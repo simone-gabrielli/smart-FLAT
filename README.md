@@ -1,6 +1,6 @@
-# Face Landmarks Labeller (dlib 68-point)
+# smart-FLAT: Smart Face Landmarks Annotation Tool (dlib 68-point)
 
-Interactive annotator to label 68 facial landmarks following the dlib model. It iterates images in a folder, collects points subset-by-subset (jaw, eyebrows, nose, eyes, mouth), allows drag-and-drop edits, and writes a dlib-compatible dataset XML.
+Interactive annotator to label 68 facial landmarks following the dlib model. It iterates images in a folder, collects points subset-by-subset (jaw, eyebrows, nose, eyes, mouth), allows drag-and-drop edits, supports optional auto-detection, and writes a dlib-compatible dataset XML.
 
 ## Key features
 - Multiple faces per image: commit one face with Enter, then continue; press Enter again (with no current points) to finish the image.
@@ -24,6 +24,14 @@ Interactive annotator to label 68 facial landmarks following the dlib model. It 
 ```
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+
+# Run as module
+python -m smart_flat --images "C:\\path\\to\\images" --output dataset.xml --window-scale 0.8
+
+# Or use the console script after install (optional)
+smart-flat --images "C:\\path\\to\\images" --output dataset.xml --window-scale 0.8
+
+# Legacy module name still works
 python -m labeller --images "C:\\path\\to\\images" --output dataset.xml --window-scale 0.8
 ```
 
@@ -46,6 +54,12 @@ pip install face-alignment torch torchvision
 
 If not installed, pressing D will print an instruction message in the console.
 
+The detector is pre-warmed by default at startup so the first D is fast. To disable pre-warm:
+
+```
+python -m smart_flat --images "C:\\path\\to\\images" --output dataset.xml --no-prewarm-detector
+```
+
 ## Notes
 - The bounding box is computed from the 68 points with a small padding and clipped to image boundaries.
 - Images are processed in natural filename order; supported extensions: .jpg, .jpeg, .png, .bmp
@@ -58,7 +72,7 @@ If not installed, pressing D will print an instruction message in the console.
 pytest
 ```
 
-- Package layout: code under `src/labeller`.
+- Package layout: code under `src/smart_flat` (legacy module `src/labeller` retained for compatibility).
 
 ## License
 MIT (or your preferred license)

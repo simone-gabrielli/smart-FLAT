@@ -21,7 +21,20 @@ class Annotator:
         self._m_drag: bool = False
         self._detected_faces: List[List[Tuple[int, int]]] = []
         self._det_idx: int = -1
+        self._window_created: bool = False
         self.radius = 4
+
+    def _create_window_if_needed(self) -> None:
+        if not self._window_created:
+            cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+            self._window_created = True
+
+    def _is_fullscreen(self) -> bool:
+        try:
+            prop = cv2.getWindowProperty(self.window_name, cv2.WND_PROP_FULLSCREEN)
+            return prop is not None and prop > 0.5
+        except cv2.error:
+            return False
 
     def _to_disp(self, x: int, y: int) -> Tuple[int, int]:
         s = self.window_scale
@@ -149,7 +162,7 @@ class Annotator:
         self._detected_faces = []
         self._det_idx = -1
 
-        cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+        self._create_window_if_needed()
         cv2.setMouseCallback(self.window_name, self._mouse_cb)
 
         while True:
@@ -157,7 +170,9 @@ class Annotator:
             cv2.imshow(self.window_name, disp)
             key = cv2.waitKey(20) & 0xFF
             if key == 27:  # ESC
+                # On quit, close the window
                 cv2.destroyWindow(self.window_name)
+                self._window_created = False
                 return "quit", None
             elif key in (13, 10):  # Enter
                 if len(self.points) == 68:
@@ -166,8 +181,7 @@ class Annotator:
                     self.faces.append(self.points[:])
                     self.points = []
                 elif len(self.points) == 0 and len(self.faces) > 0:
-                    # Finish image
-                    cv2.destroyWindow(self.window_name)
+                    # Finish image; keep window open (do not destroy) so state like fullscreen persists
                     return "saved", [f[:] for f in self.faces]
             elif key == 32:  # Space -> next subset if complete
                 subset_idx = self._current_subset_index()

@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "labeller"
-version = "0.1.0"
-description = "Interactive dlib 68-point face landmarks labeller"
+name = "smart-flat"
+version = "0.1.1"
+description = "smart-FLAT: Interactive dlib 68-point face landmarks labeller with optional auto-detect"
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [
@@ -16,6 +16,10 @@ dependencies = [
   "numpy>=1.24.0",
   "pytest>=7.0.0",
 ]
+
+[project.scripts]
+smart-flat = "smart_flat.app:main"
+labeller = "labeller.app:main"
 
 [tool.pytest.ini_options]
 addopts = "-q"

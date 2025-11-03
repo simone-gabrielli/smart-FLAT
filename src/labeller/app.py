@@ -34,6 +34,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--output", required=True, help="Output dlib dataset XML path")
     parser.add_argument("--start-index", type=int, default=0, help="Start from image index N")
     parser.add_argument("--window-scale", type=float, default=1.0, help="UI window scale (e.g., 0.8 for smaller)")
+    parser.add_argument("--no-prewarm-detector", action="store_true", help="Skip loading the landmarks detector at startup")
     args = parser.parse_args(argv)
 
     img_folder = args.images
@@ -48,6 +49,15 @@ def main(argv: List[str] | None = None) -> int:
     if not files:
         print("No images found. Supported: .jpg .jpeg .png .bmp")
         return 0
+
+    # Default: pre-warm the auto-detector so first [D] is quick (can be skipped with --no-prewarm-detector)
+    if not args.no_prewarm_detector:
+        try:
+            from .auto_detect import detect_landmarks
+            _ = detect_landmarks(np.zeros((64, 64, 3), dtype=np.uint8))
+            print("Detector pre-warmed")
+        except ImportError:
+            print("Detector pre-warm skipped: face-alignment not installed")
 
     # Load existing annotations for resume
     existing = xml_writer.read_dataset(out_xml)
