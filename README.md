@@ -26,19 +26,17 @@ python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
 # Run as module
-python -m smart_flat --images "C:\\path\\to\\images" --output dataset.xml --window-scale 0.8
+python -m smart_flat --images "C:\\path\\to\\images" --output dataset.xml
 
 # Or use the console script after install (optional)
-smart-flat --images "C:\\path\\to\\images" --output dataset.xml --window-scale 0.8
-
-# Legacy module name still works
-python -m labeller --images "C:\\path\\to\\images" --output dataset.xml --window-scale 0.8
+python -m pip install -e .
+smart-flat --images "C:\\path\\to\\images" --output dataset.xml
 ```
 
 ## UI controls
 - Left click: add a point for the current subset (until the subset limit is reached)
 - Middle-click drag: move an existing point (grab within ~8px). Right-click drag also works as an alternative.
-- Z or Ctrl+Z: undo last action (add/drag/trim/commit)
+- Z: undo last action (add/drag/trim/commit)
 - Space: advance to next subset when the current subset is complete
 - Backspace: go back to previous subset
 - Enter: commit current face when 68 points are collected; with no current points and at least one face committed, finish the image and save; then move to the next image
@@ -60,19 +58,9 @@ The detector is pre-warmed by default at startup so the first D is fast. To disa
 python -m smart_flat --images "C:\\path\\to\\images" --output dataset.xml --no-prewarm-detector
 ```
 
+The first iteration of face_alignment may take some seconds.
+
 ## Notes
 - The bounding box is computed from the 68 points with a small padding and clipped to image boundaries.
 - Images are processed in natural filename order; supported extensions: .jpg, .jpeg, .png, .bmp
 - Re-running with the same `--output` will resume and skip already-labelled images.
-
-## Development
-- Run tests:
-
-```
-pytest
-```
-
-- Package layout: code under `src/smart_flat` (legacy module `src/labeller` retained for compatibility).
-
-## License
-MIT (or your preferred license)
