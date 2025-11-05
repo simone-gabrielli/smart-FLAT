@@ -22,7 +22,7 @@ class Annotator:
         self._detected_faces: List[List[Tuple[int, int]]] = []
         self._det_idx: int = -1
         self._window_created: bool = False
-        self.radius = 4
+        self.radius = 2
 
     # --- Helpers for handling placeholders and subset progress ---
     @staticmethod
@@ -135,7 +135,7 @@ class Annotator:
             s = F.subset_for_global_index(i)
             color = s.color_bgr
             cv2.circle(canvas, (x, y), self.radius, color, thickness=-1, lineType=cv2.LINE_AA)
-            cv2.putText(canvas, str(i), (x + 4, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1, cv2.LINE_AA)
+            cv2.putText(canvas, str(i), (x + 4, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.2, color, 1, cv2.LINE_AA)
 
         # Status overlay
         subset_idx = self._current_subset_index()
