@@ -13,9 +13,11 @@ def _bbox_area(pts: np.ndarray) -> float:
 
 
 def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tuple[int, int]]]:
-    """Detect 68-point landmarks for faces in the image using face_alignment.
+    """Detect landmarks for faces using face_alignment and return 68 points per face.
 
-    Returns a list of faces, each as a list of 68 (x, y) integer tuples, sorted by face size desc.
+    Eyes (36–47) and eyebrows (17–26) are left as placeholders (0, 0) so the user can
+    refine them manually. All other indices are filled from the detector output.
+    Returns faces sorted by area desc.
     Requires the `face-alignment` package and its dependencies (torch). If not installed,
     raises ImportError.
     """
@@ -46,17 +48,23 @@ def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tupl
 
     # Sort by area desc and limit
     preds_sorted = sorted(preds, key=lambda p: _bbox_area(p), reverse=True)[:max_faces]
+    # Build full 68 with placeholders for eyebrows (17–26) and eyes (36–47)
+    empty_ranges = [(17, 26), (36, 47)]
+    empty_set = {i for a, b in empty_ranges for i in range(a, b + 1)}
     for p in preds_sorted:
         if p.shape[0] != 68:
             continue
-        pts = []
-        for (x, y) in p:
+        pts68: List[Tuple[int, int]] = [(0, 0)] * 68
+        for i in range(68):
+            if i in empty_set:
+                # leave placeholder (0,0)
+                continue
+            x, y = p[i]
             ix = int(round(float(x)))
             iy = int(round(float(y)))
             if ix < 0 or iy < 0 or ix >= W or iy >= H:
                 ix = max(0, min(ix, W - 1))
                 iy = max(0, min(iy, H - 1))
-            pts.append((ix, iy))
-        if len(pts) == 68:
-            faces.append(pts)
+            pts68[i] = (ix, iy)
+        faces.append(pts68)
     return faces

@@ -17,11 +17,11 @@ class FeatureSubset:
 # dlib 68-point model subsets and indices
 FEATURES: List[FeatureSubset] = [
     FeatureSubset("Jaw", 0, 16, (64, 64, 255)),
-    FeatureSubset("Right Eyebrow", 17, 21, (0, 128, 255)),
-    FeatureSubset("Left Eyebrow", 22, 26, (0, 255, 255)),
+    FeatureSubset("Left Glass Corner", 17, 21, (0, 128, 255)),
+    FeatureSubset("Right Glass Corner", 22, 26, (0, 255, 255)),
     FeatureSubset("Nose", 27, 35, (0, 255, 0)),
-    FeatureSubset("Right Eye", 36, 41, (255, 128, 0)),
-    FeatureSubset("Left Eye", 42, 47, (255, 0, 0)),
+    FeatureSubset("Glass Temples", 36, 41, (255, 128, 0)),
+    FeatureSubset("Glass Front", 42, 47, (255, 0, 0)),
     FeatureSubset("Mouth", 48, 67, (255, 0, 255)),
 ]
 

@@ -24,6 +24,41 @@ class Annotator:
         self._window_created: bool = False
         self.radius = 4
 
+    # --- Helpers for handling placeholders and subset progress ---
+    @staticmethod
+    def _is_placeholder(pt: Tuple[int, int]) -> bool:
+        return pt[0] == 0 and pt[1] == 0
+
+    def _get_point(self, i: int) -> Tuple[int, int]:
+        if i < len(self.points):
+            return self.points[i]
+        return (0, 0)
+
+    def _set_point(self, i: int, x: int, y: int) -> None:
+        # Ensure list is long enough and set value
+        if i < len(self.points):
+            self.points[i] = (x, y)
+        elif i == len(self.points):
+            self.points.append((x, y))
+        else:
+            # extend with placeholders up to i-1
+            missing = i - len(self.points)
+            if missing > 0:
+                self.points.extend([(0, 0)] * missing)
+            self.points.append((x, y))
+
+    def _subset_indices(self, subset: F.FeatureSubset) -> range:
+        return range(subset.start_index, subset.end_index + 1)
+
+    def _is_index_filled(self, i: int) -> bool:
+        return i < len(self.points) and not self._is_placeholder(self.points[i])
+
+    def _subset_filled_count(self, subset: F.FeatureSubset) -> int:
+        return sum(1 for i in self._subset_indices(subset) if self._is_index_filled(i))
+
+    def _subset_is_complete(self, subset: F.FeatureSubset) -> bool:
+        return self._subset_filled_count(subset) == subset.count
+
     def _create_window_if_needed(self) -> None:
         if not self._window_created:
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
@@ -45,18 +80,27 @@ class Annotator:
         return int(round(x / s)), int(round(y / s))
 
     def _current_subset_index(self) -> int:
-        return F.current_subset_from_count(len(self.points))
+        # Prefer the first subset with any missing (placeholder or beyond current length)
+        for idx, s in enumerate(F.FEATURES):
+            for i in self._subset_indices(s):
+                if not self._is_index_filled(i):
+                    return idx
+        # All filled; default to last subset
+        return len(F.FEATURES) - 1
 
     def _current_subset(self) -> F.FeatureSubset:
         return F.FEATURES[self._current_subset_index()]
 
     def _subset_complete(self, subset_idx: int) -> bool:
         s = F.FEATURES[subset_idx]
-        return len(self.points) > s.end_index
+        return self._subset_is_complete(s)
 
     def _can_add_point(self) -> bool:
         s = self._current_subset()
-        return len(self.points) <= s.end_index
+        # Add allowed if there's any missing in current subset or we still haven't reached total length
+        has_missing_in_subset = not self._subset_is_complete(s)
+        not_full_length = len(self.points) < F.total_points()
+        return has_missing_in_subset or not_full_length
 
     def _nearest_point(self, x: int, y: int, thresh: int = 8) -> Optional[int]:
         best_idx = None
@@ -85,6 +129,9 @@ class Annotator:
 
         # Draw points with per-subset color and index labels
         for i, (x, y) in enumerate(self.points):
+            # Skip placeholder points (0,0) used for eyes/eyebrows when auto-detected
+            if self._is_placeholder((x, y)):
+                continue
             s = F.subset_for_global_index(i)
             color = s.color_bgr
             cv2.circle(canvas, (x, y), self.radius, color, thickness=-1, lineType=cv2.LINE_AA)
@@ -93,8 +140,8 @@ class Annotator:
         # Status overlay
         subset_idx = self._current_subset_index()
         subset = F.FEATURES[subset_idx]
-        within = max(0, min(len(self.points) - subset.start_index, subset.count))
-        status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/68  Faces: {len(self.faces)}"
+        within = self._subset_filled_count(subset)
+        status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/{F.total_points()}  Faces: {len(self.faces)}"
         help1 = "[L-Click] add  [Middle-Drag] move (Right-Drag alt)  [D] auto-detect  [Z] undo  [Space] next  [Backspace] prev  [Enter] commit/finish  [Esc] quit"
         overlay = canvas.copy()
         cv2.rectangle(overlay, (0, 0), (overlay.shape[1], 40), (0, 0, 0), -1)
@@ -112,10 +159,22 @@ class Annotator:
             return
         ox, oy = self._to_orig(x, y)
         if event == cv2.EVENT_LBUTTONDOWN:
-            # Left-click only adds a new point for the current subset; no dragging on left button
+            # Left-click: fill the next missing point within the current subset; if none, append next
             if self._can_add_point():
                 self._push_history()
-                self.points.append((ox, oy))
+                subset = self._current_subset()
+                # Find first missing index in this subset
+                target_idx = None
+                for i in self._subset_indices(subset):
+                    if not self._is_index_filled(i):
+                        target_idx = i
+                        break
+                if target_idx is None:
+                    # No missing in subset: append if not full
+                    if len(self.points) < F.total_points():
+                        self.points.append((ox, oy))
+                else:
+                    self._set_point(target_idx, ox, oy)
         elif event == cv2.EVENT_RBUTTONDOWN:
             # Start drag if right-click near an existing point
             idx = self._nearest_point(ox, oy)
@@ -175,7 +234,9 @@ class Annotator:
                 self._window_created = False
                 return "quit", None
             elif key in (13, 10):  # Enter
-                if len(self.points) == 68:
+                # Commit only when all points are filled (no placeholders)
+                all_filled = all(self._is_index_filled(i) for i in range(F.total_points()))
+                if all_filled:
                     # Commit current face and clear for next
                     self._push_history()
                     self.faces.append(self.points[:])

@@ -14,8 +14,14 @@ from .ui import Annotator
 
 
 def _bbox_from_points(pts: List[Tuple[int, int]], img_shape: Tuple[int, int, int], pad: int = 5) -> Tuple[int, int, int, int]:
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
+    # Ignore placeholder points at (0,0) when computing bbox
+    filtered = [(x, y) for (x, y) in pts if not (x == 0 and y == 0)]
+    if not filtered:
+        # fallback to entire image if no valid points
+        h, w = img_shape[:2]
+        return 0, 0, w, h
+    xs = [p[0] for p in filtered]
+    ys = [p[1] for p in filtered]
     minx, maxx = min(xs), max(xs)
     miny, maxy = min(ys), max(ys)
     h, w = img_shape[:2]
