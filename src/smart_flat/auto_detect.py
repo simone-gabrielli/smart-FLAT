@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Tuple, Sequence
 import numpy as np
 
 
@@ -12,14 +12,14 @@ def _bbox_area(pts: np.ndarray) -> float:
     return max(0.0, w * h)
 
 
-def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tuple[int, int]]]:
-    """Detect landmarks for faces using face_alignment and return 68 points per face.
+def detect_landmarks_3d(img_bgr: np.ndarray, max_faces: int = 10) -> List[Tuple[List[Tuple[int, int]], List[float]]]:
+    """Detect landmarks using face_alignment 3D model.
 
-    Eyes (36–47) and eyebrows (17–26) are left as placeholders (0, 0) so the user can
-    refine them manually. All other indices are filled from the detector output.
-    Returns faces sorted by area desc.
-    Requires the `face-alignment` package and its dependencies (torch). If not installed,
-    raises ImportError.
+    Returns a list of faces; for each face returns (xy_list, z_list):
+      - xy_list: List[Tuple[int,int]] of length 68 with (x,y) pixel coords; eyebrows and eyes are placeholders (0,0)
+      - z_list: List[float] of length 68 with z from face_alignment (0.0 for placeholders)
+
+    Sorted by face area descending (in 2D). Requires `face-alignment` (THREE_D).
     """
     try:
         import face_alignment  # type: ignore
@@ -33,17 +33,17 @@ def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tupl
     img_rgb = img_bgr[:, :, ::-1]
 
     # Initialize model (cache in function attribute to avoid reloading each time)
-    if not hasattr(detect_landmarks, "_fa"):
+    if not hasattr(detect_landmarks_3d, "_fa"):
         device = "cuda" if getattr(torch, "cuda", None) and torch.cuda.is_available() else "cpu"
-        detect_landmarks._fa = face_alignment.FaceAlignment(  # type: ignore[attr-defined]
+        detect_landmarks_3d._fa = face_alignment.FaceAlignment(  # type: ignore[attr-defined]
             face_alignment.LandmarksType.THREE_D,
             flip_input=False,
             device=device,
         )
-    fa = detect_landmarks._fa  # type: ignore[attr-defined]
+    fa = detect_landmarks_3d._fa  # type: ignore[attr-defined]
 
     preds = fa.get_landmarks(img_rgb) or []
-    faces = []
+    faces: List[Tuple[List[Tuple[int, int]], List[float]]] = []
     H, W = img_bgr.shape[:2]
 
     # Sort by area desc and limit
@@ -55,9 +55,11 @@ def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tupl
         if p.shape[0] != 68:
             continue
         pts68: List[Tuple[int, int]] = [(0, 0)] * 68
+        z_list: List[float] = [0.0] * 68
         for i in range(68):
             if i in empty_set:
-                # leave placeholder (0,0)
+                # leave placeholder (0,0) and 0 depth
+                z_list[i] = 0.0
                 continue
             x, y, z = p[i]
             ix = int(round(float(x)))
@@ -66,5 +68,18 @@ def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tupl
                 ix = max(0, min(ix, W - 1))
                 iy = max(0, min(iy, H - 1))
             pts68[i] = (ix, iy)
-        faces.append(pts68)
+            try:
+                z_list[i] = float(z)
+            except Exception:
+                z_list[i] = 0.0
+        faces.append((pts68, z_list))
     return faces
+
+
+def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tuple[int, int]]]:
+    """Legacy 2D-only wrapper for compatibility.
+
+    Uses detect_landmarks_3d and discards depth values.
+    """
+    results = detect_landmarks_3d(img_bgr, max_faces=max_faces)
+    return [xy for (xy, _z) in results]

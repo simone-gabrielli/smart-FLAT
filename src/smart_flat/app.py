@@ -92,12 +92,14 @@ def main(argv: List[str] | None = None) -> int:
             print("Exiting by user request. Progress saved so far.")
             break
         if status == "saved" and faces is not None and len(faces) > 0:
-            # Add all faces for this image
-            for points in faces:
+            # Add all faces for this image; faces are dicts with xy/z
+            for face in faces:
+                points = face.get("xy", [])
+                z_list = face.get("z", None)
                 if len(points) != F.total_points():
                     continue
                 box = _bbox_from_points(points, img.shape)
-                annotations.append(xml_writer.Annotation(file=path, box=box, parts=points))
+                annotations.append(xml_writer.Annotation(file=path, box=box, parts=points, z=z_list))
             # Write dataset with all annotations accumulated
             xml_writer.write_dataset(out_xml, annotations)
             print(f"Saved {len(faces)} face(s) for: {path}")

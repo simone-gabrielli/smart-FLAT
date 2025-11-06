@@ -18,6 +18,7 @@ try:
         parse_3d_xml,
         project_weak_perspective,
         init_params_for_image,
+        euler_degrees_to_matrix,
     )
 except Exception:
     # Fallback: local import path if mirrored in this package (not present by default)
@@ -35,7 +36,8 @@ class Annotator:
         self.display_img = None  # type: Optional[np.ndarray]
         self.orig_img = None     # type: Optional[np.ndarray]
         self.points: List[Tuple[int, int]] = []
-        self.faces: List[List[Tuple[int, int]]] = []
+        # Each face entry will be a dict with keys: 'xy' (List[Tuple[int,int]]), 'z_fa' (List[float]), 'z_proj' (List[float])
+        self.faces: List[dict] = []
         self._history: List[Tuple[List[Tuple[int, int]], List[List[Tuple[int, int]]]]] = []
         self.drag_index: Optional[int] = None
         self._r_drag: bool = False
@@ -62,6 +64,13 @@ class Annotator:
         self._drag3d_kind: Optional[str] = None  # 'rotate' | 'translate' | None
         self._drag3d_anchor: Optional[Tuple[int, int]] = None
         self._drag3d_params0: Optional[dict] = None
+        # Depth buffer per landmark
+        self._z: List[float] = []        # current committed z (from FA or projection)
+        self._proj_z: Optional[List[float]] = None  # z from current temp projection (for overlay / apply)
+    # Calibration subset (indices into landmark set). Default to stable anchors.
+    # You can toggle usage at runtime; requires n >= 3 valid correspondences.
+    self._calib_indices: List[int] = [30, 36, 45, 48, 54]
+    self._use_subset_calib: bool = True
 
     # --- Helpers for handling placeholders and subset progress ---
     @staticmethod
@@ -160,7 +169,18 @@ class Annotator:
 
     def _push_history(self) -> None:
         # Deep copy points and faces
-        self._history.append((self.points[:], [f[:] for f in self.faces]))
+        # Deep-copy face dicts safely
+        faces_copy = []
+        for f in self.faces:
+            if isinstance(f, dict):
+                faces_copy.append({
+                    "xy": f.get("xy", [])[:],
+                    "z": f.get("z", [])[:],
+                })
+            else:
+                # backward compatibility if faces was list of lists
+                faces_copy.append(f[:])
+        self._history.append((self.points[:], faces_copy))
 
     def _undo(self) -> None:
         if self._history:
@@ -186,7 +206,7 @@ class Annotator:
         if self._managing_3d and self._proj_pts2d is not None:
             for i, (x, y) in enumerate(self._proj_pts2d):
                 cv2.circle(canvas, (x, y), max(1, self.radius), (255, 255, 0), thickness=1, lineType=cv2.LINE_AA)
-                cv2.putText(canvas, str(i), (x + 3, y + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 0), 1, cv2.LINE_AA)
+                # cv2.putText(canvas, str(i), (x + 3, y + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.2, (255, 255, 0), 1, cv2.LINE_AA)
 
         # Status overlay
         subset_idx = self._current_subset_index()
@@ -195,14 +215,14 @@ class Annotator:
         status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/{F.total_points()}  Faces: {len(self.faces)}"
         if self._managing_3d:
             if self._proj_mode == 'rotate':
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [S] match-scale  [I] idx-mode  [C] confirm  [X] cancel"
             elif self._proj_mode == 'translate':
-                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [C] confirm  [X] cancel"
+                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [S] match-scale  [I] idx-mode  [C] confirm  [X] cancel"
             else:
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [A] apply-missing  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [S] match-scale  [I] idx-mode  [A] apply-missing  [C] confirm  [X] cancel"
             help1 = f"[3D] {mode_help}  [Z] undo  [Enter] commit  [Esc] quit"
         else:
-            help1 = "[L-Click] add  [Middle-Drag] move (Right-Drag alt)  [D] auto  [P] load3D  [Z] undo  [Enter] commit  [Esc] quit"
+            help1 = "[D] auto-3D  [P] load3D  [Z] undo  [Enter] commit  [Esc] quit"
         overlay = canvas.copy()
         top_bar_h = 40
         if self._managing_3d and self._proj_pts2d is not None and self._proj_params is not None:
@@ -214,7 +234,8 @@ class Annotator:
         cv2.putText(canvas, help1, (10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
         if self._managing_3d and self._proj_pts2d is not None and self._proj_params is not None:
             p = self._proj_params
-            info = f"3D: mode={self._proj_mode} axis={self._proj_axis} yaw={p['yaw']:.1f} pitch={p['pitch']:.1f} roll={p['roll']:.1f} scale={p['scale']:.2f} tx={p['tx']:.0f} ty={p['ty']:.0f}"
+            idx_mode = "subset" if self._use_subset_calib else "all"
+            info = f"3D: mode={self._proj_mode} axis={self._proj_axis} yaw={p['yaw']:.1f} pitch={p['pitch']:.1f} roll={p['roll']:.1f} scale={p['scale']:.2f} tx={p['tx']:.0f} ty={p['ty']:.0f}  calib:{idx_mode}"
             cv2.putText(canvas, info, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 220, 255), 1, cv2.LINE_AA)
 
         # Input overlay for manual 3D XML path
@@ -234,6 +255,7 @@ class Annotator:
     def _recompute_projection(self) -> None:
         if self._model3d is None or self._proj_params is None or self.orig_img is None or project_weak_perspective is None:
             self._proj_pts2d = None
+            self._proj_z = None
             return
         p = self._proj_params
         pts2 = project_weak_perspective(
@@ -246,6 +268,58 @@ class Annotator:
             ty=float(p["ty"]),
             center=p.get("center"),
         )
+        # Also compute rotated depth (z) in model coordinates (before scale/translate)
+        try:
+            C = p.get("center")
+            center = C if C is not None else self._model3d.mean(axis=0, keepdims=True)
+            X = self._model3d.astype(np.float32) - center
+            R = euler_degrees_to_matrix(float(p["yaw"]), float(p["pitch"]), float(p["roll"]))
+            Xr = (R @ X.T).T
+            # Scale z into pixel-like units using the same scale used for x/y
+            z_raw = Xr[:, 2].astype(np.float32) * float(p["scale"])
+            z_arr = z_raw.copy()
+            # Optional: calibrate projected z to face-alignment z scale via linear fit (a*z + b)
+            try:
+                if self._z and any(abs(v) > 1e-9 for v in self._z):
+                    n = min(len(self._z), z_arr.shape[0])
+                    # Determine which indices to use for calibration
+                    if self._use_subset_calib:
+                        idxs = [i for i in self._calib_indices if i < n and abs(self._z[i]) > 1e-9]
+                    else:
+                        idxs = [i for i in range(n) if abs(self._z[i]) > 1e-9]
+                    # First: align sign if FA and projection trends are opposite
+                    if len(idxs) >= 2:
+                        import numpy as _np
+                        sgn_score = float(_np.dot(_np.array([z_arr[i] for i in idxs], dtype=_np.float32),
+                                                  _np.array([self._z[i] for i in idxs], dtype=_np.float32)))
+                        if sgn_score < 0:
+                            z_arr = -z_arr
+                            if self._dbg:
+                                print("[3D] z sign flipped to match FA orientation", flush=True)
+                        # Then fit linear scale + offset
+                        import numpy as _np
+                        x = _np.array([z_arr[i] for i in idxs], dtype=_np.float32)
+                        y = _np.array([self._z[i] for i in idxs], dtype=_np.float32)
+                        # Solve least squares for [a,b]
+                        A = _np.stack([x, _np.ones_like(x)], axis=1)
+                        sol, *_ = _np.linalg.lstsq(A, y, rcond=None)
+                        a = float(sol[0])
+                        b = float(sol[1])
+                        z_arr = a * z_arr + b
+                        if self._dbg:
+                            used = idxs[:]
+                            print(f"[3D] z calibration a={a:.4f} b={b:.4f} using {len(idxs)} pts  idx={used}", flush=True)
+                    elif len(idxs) == 1 and abs(z_arr[idxs[0]]) > 1e-9:
+                        a = float(self._z[idxs[0]] / z_arr[idxs[0]])
+                        z_arr = a * z_arr
+                        if self._dbg:
+                            print(f"[3D] z calibration single-point a={a:.4f}", flush=True)
+            except Exception as _e:
+                if self._dbg:
+                    print(f"[3D] z calibration failed: {_e}", flush=True)
+            self._proj_z = [float(v) for v in z_arr]
+        except Exception:
+            self._proj_z = None
         h, w = self.orig_img.shape[:2]
         pts2[:, 0] = np.clip(pts2[:, 0], 0, w - 1)
         pts2[:, 1] = np.clip(pts2[:, 1], 0, h - 1)
@@ -255,6 +329,88 @@ class Annotator:
             ys = pts2[:, 1]
             print(f"[3D] recompute: yaw={p['yaw']} pitch={p['pitch']} roll={p['roll']} scale={p['scale']} tx={p['tx']} ty={p['ty']}", flush=True)
             print(f"[3D] recompute: x[{xs.min():.1f},{xs.max():.1f}] y[{ys.min():.1f},{ys.max():.1f}] n={len(self._proj_pts2d)}", flush=True)
+
+    # --- Calibration utilities ---
+    def _get_valid_calib_indices(self) -> List[int]:
+        """Return indices usable for calibration based on current data and mode.
+        Requires: projected 2D set, current points (xy), and (optionally) z.
+        """
+        total = min(len(self.points), len(self._proj_pts2d) if self._proj_pts2d is not None else 0)
+        if total <= 0:
+            return []
+        if self._use_subset_calib:
+            idxs = [i for i in self._calib_indices if i < total and not self._is_placeholder(self.points[i])]
+        else:
+            idxs = [i for i in range(total) if not self._is_placeholder(self.points[i])]
+        return idxs
+
+    @staticmethod
+    def _estimate_xy_scale_tx_ty(P: np.ndarray, Q: np.ndarray) -> Tuple[float, float, float]:
+        """Estimate similarity scale and translation s, tx, ty to best align P -> Q in least squares.
+        P, Q: Nx2 arrays (float). Returns (s, tx, ty)."""
+        assert P.shape == Q.shape and P.shape[1] == 2
+        N = P.shape[0]
+        if N < 2:
+            return 1.0, 0.0, 0.0
+        muP = P.mean(axis=0)
+        muQ = Q.mean(axis=0)
+        P0 = P - muP
+        Q0 = Q - muQ
+        denom = float(np.sum(P0 * P0))
+        if denom < 1e-12:
+            return 1.0, float(muQ[0] - muP[0]), float(muQ[1] - muP[1])
+        s = float(np.sum(P0 * Q0) / denom)
+        tx = float(muQ[0] - s * muP[0])
+        ty = float(muQ[1] - s * muP[1])
+        return s, tx, ty
+
+    @staticmethod
+    def _estimate_z_linear(zp: np.ndarray, zt: np.ndarray) -> Tuple[float, float, bool]:
+        """Estimate z calibration zt ~= a*zp + b with optional sign flip on zp.
+        Returns (a, b, flipped).
+        """
+        assert zp.shape == zt.shape
+        if zp.size < 2:
+            return 1.0, 0.0, False
+        sgn = float(np.dot(zp, zt))
+        flipped = False
+        if sgn < 0:
+            zp = -zp
+            flipped = True
+        A = np.stack([zp, np.ones_like(zp)], axis=1)
+        sol, *_ = np.linalg.lstsq(A, zt, rcond=None)
+        a = float(sol[0])
+        b = float(sol[1])
+        return a, b, flipped
+
+    def _apply_match_scale(self) -> None:
+        """Use n>=3 corresponding points (model-projected vs auto-detected) to match scale and translation.
+        - Adjust 2D projection parameters: scale, tx, ty (least-squares over selected indices)
+        - Calibrate z via linear fit (a*z+b) using the same indices (applied implicitly on next recompute)
+        """
+        if not self._managing_3d or self._proj_params is None or self._proj_pts2d is None:
+            print("[3D] match-scale: 3D manage mode not active", flush=True)
+            return
+        idxs = self._get_valid_calib_indices()
+        if len(idxs) < 3:
+            print(f"[3D] match-scale: need >=3 valid points, have {len(idxs)}", flush=True)
+            return
+        # Build arrays
+        P = np.array([self._proj_pts2d[i] for i in idxs], dtype=np.float32)
+        Q = np.array([self.points[i] for i in idxs], dtype=np.float32)
+        s, tx, ty = self._estimate_xy_scale_tx_ty(P, Q)
+        # Update projection params
+        self._proj_params['scale'] = float(self._proj_params['scale']) * float(s)
+        self._proj_params['tx'] = float(self._proj_params['tx']) + float(tx)
+        self._proj_params['ty'] = float(self._proj_params['ty']) + float(ty)
+        # Recompute to refresh proj points and z
+        self._recompute_projection()
+        # Report
+        try:
+            used = idxs[:]
+            print(f"[3D] match-scale: n={len(idxs)} s*={s:.4f} tx+= {tx:.2f} ty+= {ty:.2f}  idx={used}", flush=True)
+        except Exception:
+            pass
 
     def _load_3d_model_path(self, path: str) -> bool:
         if parse_3d_xml is None or init_params_for_image is None:
@@ -318,6 +474,15 @@ class Annotator:
         """Apply projected points to fill missing, then exit 3D manage mode."""
         if self._proj_pts2d is None:
             return
+        # Always capture projection z for all available indices into unified self._z
+        if self._proj_z is not None:
+            total = F.total_points()
+            n_avail = min(len(self._proj_z), total)
+            if len(self._z) < n_avail:
+                self._z.extend([0.0] * (n_avail - len(self._z)))
+            for idx in range(n_avail):
+                self._z[idx] = float(self._proj_z[idx])
+        # Fill 2D where missing
         self._apply_projection_fill_missing()
         # Keep cached model; clear only transient projection state and leave manage mode
         self._proj_params = None
@@ -374,44 +539,11 @@ class Annotator:
                 self._drag3d_params0 = None
             return  # do not fall through to point editing while managing 3D
 
-        # Default behavior: point editing
-        if event == cv2.EVENT_LBUTTONDOWN:
-            # Left-click: fill the first globally missing index (no per-category restriction)
-            if self._can_add_point():
-                self._push_history()
-                target_idx = self._first_missing_global()
-                if target_idx is not None:
-                    self._set_point(target_idx, ox, oy)
-        elif event == cv2.EVENT_RBUTTONDOWN:
-            # Start drag if right-click near an existing point
-            idx = self._nearest_point(ox, oy)
-            if idx is not None:
-                self._push_history()
-                self.drag_index = idx
-                self._r_drag = True
-        elif event == cv2.EVENT_MBUTTONDOWN:
-            # Start drag if middle-click near an existing point (preferred)
-            idx = self._nearest_point(ox, oy)
-            if idx is not None:
-                self._push_history()
-                self.drag_index = idx
-                self._m_drag = True
-        elif event == cv2.EVENT_MOUSEMOVE:
-            # Drag when we have an active drag (right or middle)
-            if self.drag_index is not None and (self._r_drag or self._m_drag):
-                # Constrain within image bounds
-                h, w = self.orig_img.shape[:2]
-                nx = max(0, min(ox, w - 1))
-                ny = max(0, min(oy, h - 1))
-                self.points[self.drag_index] = (nx, ny)
-        elif event == cv2.EVENT_RBUTTONUP:
-            self.drag_index = None
-            self._r_drag = False
-        elif event == cv2.EVENT_MBUTTONUP:
-            self.drag_index = None
-            self._m_drag = False
+        # Default behavior: manual point editing disabled (only auto/3D projection allowed)
+        # Swallow mouse events silently when not in 3D manage mode.
+        return
 
-    def annotate(self, img: np.ndarray) -> Tuple[str, Optional[List[List[Tuple[int, int]]]]]:
+    def annotate(self, img: np.ndarray) -> Tuple[str, Optional[List[dict]]]:
         """Run interactive annotation on the given image array.
 
         Returns (status, faces) where:
@@ -427,6 +559,7 @@ class Annotator:
         self._m_drag = False
         self._detected_faces = []
         self._det_idx = -1
+        self._z = []
 
         self._create_window_if_needed()
         cv2.setMouseCallback(self.window_name, self._mouse_cb)
@@ -471,11 +604,23 @@ class Annotator:
                 if all_filled:
                     # Commit current face and clear for next
                     self._push_history()
-                    self.faces.append(self.points[:])
+                    total = F.total_points()
+                    xy = self.points[:]
+                    # Ensure depth array is sized to total points
+                    z_list = [(self._z[i] if i < len(self._z) else 0.0) for i in range(total)]
+                    self.faces.append({"xy": xy, "z": z_list})
+                    # reset for next face
                     self.points = []
+                    self._z = []
                 elif len(self.points) == 0 and len(self.faces) > 0:
                     # Finish image; keep window open (do not destroy) so state like fullscreen persists
-                    return "saved", [f[:] for f in self.faces]
+                    out_faces = []
+                    for f in self.faces:
+                        out_faces.append({
+                            "xy": f.get("xy", [])[:],
+                            "z": f.get("z", [])[:],
+                        })
+                    return "saved", out_faces
             elif key == 32:  # Space -> next subset if complete
                 subset_idx = self._current_subset_index()
                 if subset_idx < len(F.FEATURES) - 1:
@@ -491,27 +636,33 @@ class Annotator:
                     if len(self.points) > keep:
                         self._push_history()
                         self.points = self.points[:keep]
+                        if len(self._z) > keep:
+                            self._z = self._z[:keep]
             elif key in (ord('z'), ord('Z'), 26):  # Undo (Z or Ctrl+Z)
                 self._undo()
             elif key in (ord('d'), ord('D')):
-                # Auto-detect landmarks using face_alignment (optional dependency)
+                # Auto-detect landmarks with depth using face_alignment (optional dependency)
                 try:
                     if not self._detected_faces:
-                        from .auto_detect import detect_landmarks
-                        faces = detect_landmarks(self.orig_img)
+                        from .auto_detect import detect_landmarks_3d
+                        faces = detect_landmarks_3d(self.orig_img)
                         if not faces:
                             print("Auto-detect: no faces found", flush=True)
                             continue
-                        self._detected_faces = faces
+                        self._detected_faces = faces  # List[(xy, z_fa)]
                         self._det_idx = 0
                     else:
                         # Cycle to next detected face
                         self._det_idx = (self._det_idx + 1) % len(self._detected_faces)
                     # Apply current detected face
                     self._push_history()
-                    self.points = self._detected_faces[self._det_idx][:]
+                    xy, z_fa = self._detected_faces[self._det_idx]
+                    self.points = xy[:]
+                    # set depth array length
+                    total = F.total_points()
+                    self._z = [(z_fa[i] if i < len(z_fa) else 0.0) for i in range(total)]
                     print(f"Auto: face {self._det_idx+1}/{len(self._detected_faces)}", flush=True)
-                except ImportError as e:
+                except ImportError:
                     print("Auto-detect not available", flush=True)
             elif key == ord('p'):
                 # Reuse cached model if available; otherwise open dialog
@@ -539,6 +690,13 @@ class Annotator:
                 self._confirm_projection()
             elif self._managing_3d and key in (ord('x'),):
                 self._cancel_projection()
+            elif self._managing_3d and key in (ord('s'), ord('S')):
+                # Match scale/translation using selected indices
+                self._apply_match_scale()
+            elif self._managing_3d and key in (ord('i'), ord('I')):
+                self._use_subset_calib = not self._use_subset_calib
+                mode = "subset" if self._use_subset_calib else "all"
+                print(f"[3D] calib index mode: {mode}  default subset={self._calib_indices}", flush=True)
             elif self._managing_3d and key in (ord('1'),):
                 self._proj_axis = 'yaw'
             elif self._managing_3d and key in (ord('2'),):
