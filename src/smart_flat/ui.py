@@ -60,6 +60,10 @@ class Annotator:
         # input overlay (for 3D XML path when Tk is unavailable)
         self._input_path_mode = False
         self._input_buffer = ""
+        # mapping input overlay (fa_idx:model_idx pairs)
+        self._input_pairs_mode = False
+        self._pairs_buffer = ""
+        self._fa_model_pairs: Optional[List[Tuple[int, int]]] = None
         # 3D mouse drag state
         self._drag3d_kind: Optional[str] = None  # 'rotate' | 'translate' | None
         self._drag3d_anchor: Optional[Tuple[int, int]] = None
@@ -211,11 +215,11 @@ class Annotator:
         status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/{F.total_points()}  Faces: {len(self.faces)}"
         if self._managing_3d:
             if self._proj_mode == 'rotate':
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [M] map-idx  [C] confirm  [X] cancel"
             elif self._proj_mode == 'translate':
-                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [C] confirm  [X] cancel"
+                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [M] map-idx  [C] confirm  [X] cancel"
             else:
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [A] apply-missing  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [M] map-idx  [A] apply-missing  [C] confirm  [X] cancel"
             help1 = f"[3D] {mode_help}  [Z] undo  [Enter] commit  [Esc] quit"
         else:
             help1 = "[D] auto-3D  [P] load3D  [Z] undo  [Enter] commit  [Esc] quit"
@@ -242,6 +246,18 @@ class Annotator:
             cv2.putText(canvas, prompt, (10, h - box_h + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1, cv2.LINE_AA)
             shown = self._input_buffer[-80:]
             cv2.putText(canvas, shown + "|", (10, h - box_h + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 200), 1, cv2.LINE_AA)
+
+        # Input overlay for correspondences mapping
+        if self._input_pairs_mode:
+            h, w = canvas.shape[:2]
+            box_h = 80
+            cv2.rectangle(canvas, (0, h - box_h), (w, h), (10, 10, 10), -1)
+            prompt1 = "Enter correspondences fa:model (comma-separated, >=3). Ex: 30:10,36:42,45:50"
+            prompt2 = "Enter=OK  Esc=cancel"
+            cv2.putText(canvas, prompt1, (10, h - box_h + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 230, 230), 1, cv2.LINE_AA)
+            cv2.putText(canvas, prompt2, (10, h - box_h + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 220, 255), 1, cv2.LINE_AA)
+            shown = self._pairs_buffer[-80:]
+            cv2.putText(canvas, shown + "|", (10, h - box_h + 62), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 200), 1, cv2.LINE_AA)
 
         if self.window_scale != 1.0:
             canvas = cv2.resize(canvas, None, fx=self.window_scale, fy=self.window_scale, interpolation=cv2.INTER_LINEAR)
@@ -276,34 +292,48 @@ class Annotator:
             # Optional: calibrate projected z to face-alignment z scale via linear fit (a*z + b)
             try:
                 if self._z and any(abs(v) > 1e-9 for v in self._z):
-                    n = min(len(self._z), z_arr.shape[0])
-                    idxs = [i for i in range(n) if abs(self._z[i]) > 1e-9]
-                    # First: align sign if FA and projection trends are opposite
-                    if len(idxs) >= 2:
+                    # Prefer calibration using explicit correspondences if available
+                    x_list = []  # projected z values
+                    y_list = []  # FA z values
+                    pairs = None
+                    if self._fa_model_pairs:
+                        pairs = self._normalize_pairs_orientation(self._fa_model_pairs)
+                    if pairs:
+                        for fa_idx, mo_idx in pairs:
+                            if 0 <= mo_idx < z_arr.shape[0] and 0 <= fa_idx < len(self._z) and abs(self._z[fa_idx]) > 1e-9:
+                                x_list.append(z_arr[mo_idx])
+                                y_list.append(self._z[fa_idx])
+                    if not x_list:
+                        # Fallback to naive index alignment
+                        n = min(len(self._z), z_arr.shape[0])
+                        for i in range(n):
+                            if abs(self._z[i]) > 1e-9:
+                                x_list.append(z_arr[i])
+                                y_list.append(self._z[i])
+                    if len(x_list) >= 1:
                         import numpy as _np
-                        sgn_score = float(_np.dot(_np.array([z_arr[i] for i in idxs], dtype=_np.float32),
-                                                  _np.array([self._z[i] for i in idxs], dtype=_np.float32)))
+                        # Sign alignment
+                        sgn_score = float(_np.dot(_np.array(x_list, dtype=_np.float32), _np.array(y_list, dtype=_np.float32)))
                         if sgn_score < 0:
                             z_arr = -z_arr
+                            x_list = [-v for v in x_list]
                             if self._dbg:
                                 print("[3D] z sign flipped to match FA orientation", flush=True)
-                        # Then fit linear scale + offset
-                        import numpy as _np
-                        x = _np.array([z_arr[i] for i in idxs], dtype=_np.float32)
-                        y = _np.array([self._z[i] for i in idxs], dtype=_np.float32)
-                        # Solve least squares for [a,b]
-                        A = _np.stack([x, _np.ones_like(x)], axis=1)
-                        sol, *_ = _np.linalg.lstsq(A, y, rcond=None)
-                        a = float(sol[0])
-                        b = float(sol[1])
-                        z_arr = a * z_arr + b
-                        if self._dbg:
-                            print(f"[3D] z calibration a={a:.4f} b={b:.4f} using {len(idxs)} pts", flush=True)
-                    elif len(idxs) == 1 and abs(z_arr[idxs[0]]) > 1e-9:
-                        a = float(self._z[idxs[0]] / z_arr[idxs[0]])
-                        z_arr = a * z_arr
-                        if self._dbg:
-                            print(f"[3D] z calibration single-point a={a:.4f}", flush=True)
+                        if len(x_list) >= 2:
+                            x = _np.array(x_list, dtype=_np.float32)
+                            y = _np.array(y_list, dtype=_np.float32)
+                            A = _np.stack([x, _np.ones_like(x)], axis=1)
+                            sol, *_ = _np.linalg.lstsq(A, y, rcond=None)
+                            a = float(sol[0]); b = float(sol[1])
+                            z_arr = a * z_arr + b
+                            if self._dbg:
+                                print(f"[3D] z calibration a={a:.4f} b={b:.4f} using {len(x_list)} pairs", flush=True)
+                        else:
+                            if abs(x_list[0]) > 1e-9:
+                                a = float(y_list[0] / x_list[0])
+                                z_arr = a * z_arr
+                                if self._dbg:
+                                    print(f"[3D] z calibration single-point a={a:.4f}", flush=True)
             except Exception as _e:
                 if self._dbg:
                     print(f"[3D] z calibration failed: {_e}", flush=True)
@@ -319,6 +349,182 @@ class Annotator:
             ys = pts2[:, 1]
             print(f"[3D] recompute: yaw={p['yaw']} pitch={p['pitch']} roll={p['roll']} scale={p['scale']} tx={p['tx']} ty={p['ty']}", flush=True)
             print(f"[3D] recompute: x[{xs.min():.1f},{xs.max():.1f}] y[{ys.min():.1f},{ys.max():.1f}] n={len(self._proj_pts2d)}", flush=True)
+
+    # --- Mapping and scale helpers ---
+    def _parse_pairs(self, text: str) -> Tuple[bool, Optional[List[Tuple[int, int]]]]:
+        """Parse 'fa:model' pairs from text. Returns (ok, list)."""
+        try:
+            parts = [p.strip() for p in text.replace(';', ',').split(',') if p.strip()]
+            pairs: List[Tuple[int, int]] = []
+            for p in parts:
+                if ':' not in p:
+                    return False, None
+                a, b = p.split(':', 1)
+                fa = int(a.strip())
+                mo = int(b.strip())
+                if fa < 0 or mo < 0:
+                    return False, None
+                pairs.append((fa, mo))
+            # Deduplicate by fa index (keep last)
+            dedup = {}
+            for fa, mo in pairs:
+                dedup[fa] = mo
+            out = [(fa, dedup[fa]) for fa in sorted(dedup.keys())]
+            return True, out
+        except Exception:
+            return False, None
+
+    def _normalize_pairs_orientation(self, pairs: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        """Ensure pairs are in (fa_idx, model_idx) order. If user provided (model:fa),
+        detect and swap to maximize valid in-range correspondences.
+        """
+        if not pairs:
+            return pairs
+        fa_len = len(self.points) if self.points else 68
+        model_len = int(self._model3d.shape[0]) if self._model3d is not None else 0
+        def count_valid(as_fa_model: List[Tuple[int,int]]):
+            c = 0
+            for a,b in as_fa_model:
+                if 0 <= a < fa_len and 0 <= b < model_len:
+                    c += 1
+            return c
+        as_is = pairs
+        swapped = [(b,a) for (a,b) in pairs]
+        if count_valid(as_is) >= count_valid(swapped):
+            return as_is
+        else:
+            if self._dbg:
+                print("[3D] mapping interpreted as model:fa; swapped to fa:model", flush=True)
+            return swapped
+
+    def _estimate_metric_scale_from_pairs(self, pairs: List[Tuple[int, int]]) -> Optional[float]:
+        """Estimate pixels-per-meter scale from FA 2D points and model 3D points using pairwise distances.
+        Uses all unordered pairs among the provided correspondences and returns median(d2D/d3D).
+        """
+        if not pairs or self._model3d is None or not self.points:
+            return None
+        pts2_list: List[np.ndarray] = []
+        pts3_list: List[np.ndarray] = []
+        for fa_idx, mo_idx in pairs:
+            if 0 <= fa_idx < len(self.points) and 0 <= mo_idx < self._model3d.shape[0]:
+                p2 = self.points[fa_idx]
+                if not self._is_placeholder(p2):
+                    pts2_list.append(np.array(p2, dtype=np.float32))
+                    pts3_list.append(self._model3d[mo_idx].astype(np.float32))
+        m = len(pts2_list)
+        if m < 3:
+            return None
+        ratios: List[float] = []
+        for i in range(m):
+            for j in range(i + 1, m):
+                d2 = float(np.linalg.norm(pts2_list[i] - pts2_list[j]))
+                d3 = float(np.linalg.norm(pts3_list[i] - pts3_list[j]))
+                if d3 > 1e-12 and d2 > 1e-6:
+                    ratios.append(d2 / d3)
+        if not ratios:
+            return None
+        ratios.sort()
+        return float(ratios[len(ratios) // 2])
+
+    def _apply_metric_scale_from_pairs(self, pairs: List[Tuple[int, int]]) -> None:
+        if self._proj_params is None:
+            return
+        s = self._estimate_metric_scale_from_pairs(pairs)
+        if s is None:
+            print("[3D] metric-scale: need >=3 valid correspondences", flush=True)
+            return
+        self._proj_params['scale'] = float(s)
+        self._recompute_projection()
+        if self._proj_pts2d is None:
+            return
+        # Align centroids for translation
+        P = []
+        Q = []
+        for fa_idx, mo_idx in pairs:
+            if fa_idx < len(self.points) and mo_idx < len(self._proj_pts2d) and not self._is_placeholder(self.points[fa_idx]):
+                P.append(self._proj_pts2d[mo_idx])
+                Q.append(self.points[fa_idx])
+        if len(P) >= 1:
+            P = np.array(P, dtype=np.float32)
+            Q = np.array(Q, dtype=np.float32)
+            muP = P.mean(axis=0)
+            muQ = Q.mean(axis=0)
+            self._proj_params['tx'] = float(self._proj_params['tx']) + float(muQ[0] - muP[0])
+            self._proj_params['ty'] = float(self._proj_params['ty']) + float(muQ[1] - muP[1])
+            self._recompute_projection()
+
+    def _eval_fit_error(self, params: dict, pairs: List[Tuple[int, int]]) -> float:
+        """Compute mean squared 2D error over given correspondences for params."""
+        if self._model3d is None:
+            return 1e12
+        pts2 = project_weak_perspective(
+            self._model3d,
+            yaw=float(params['yaw']), pitch=float(params['pitch']), roll=float(params['roll']),
+            scale=float(params['scale']), tx=float(params['tx']), ty=float(params['ty']),
+            center=params.get('center')
+        )
+        err = 0.0
+        k = 0
+        for fa_idx, mo_idx in pairs:
+            if fa_idx < len(self.points) and mo_idx < pts2.shape[0] and not self._is_placeholder(self.points[fa_idx]):
+                dx = float(pts2[mo_idx, 0] - self.points[fa_idx][0])
+                dy = float(pts2[mo_idx, 1] - self.points[fa_idx][1])
+                err += dx * dx + dy * dy
+                k += 1
+        return err / max(1, k)
+
+    def _auto_fit_from_pairs(self, pairs: List[Tuple[int, int]]) -> None:
+        """Fit yaw/pitch/roll/scale/tx/ty from correspondences using coordinate descent.
+        Starts by setting scale from metric distances and aligning centroids, then refines all params.
+        """
+        if self._model3d is None:
+            return
+        # Initialize params if needed
+        if self._proj_params is None:
+            if self.orig_img is not None and init_params_for_image is not None:
+                self._proj_params = init_params_for_image(self.orig_img.shape, self._model3d)
+            else:
+                self._proj_params = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, "scale": 1.0, "tx": 0.0, "ty": 0.0, "center": self._model3d.mean(axis=0, keepdims=True)}
+        p = dict(self._proj_params)
+        # Metric scale from pairs
+        s = self._estimate_metric_scale_from_pairs(pairs)
+        if s is not None and s > 0:
+            p['scale'] = float(s)
+        # Centroid align translation at current rotation
+        pts2 = project_weak_perspective(self._model3d, yaw=p['yaw'], pitch=p['pitch'], roll=p['roll'], scale=p['scale'], tx=0.0, ty=0.0, center=p.get('center'))
+        P = []
+        Q = []
+        for fa_idx, mo_idx in pairs:
+            if fa_idx < len(self.points) and mo_idx < pts2.shape[0] and not self._is_placeholder(self.points[fa_idx]):
+                P.append(pts2[mo_idx])
+                Q.append(self.points[fa_idx])
+        if len(P) >= 1:
+            P = np.array(P, dtype=np.float32); Q = np.array(Q, dtype=np.float32)
+            muP = P.mean(axis=0); muQ = Q.mean(axis=0)
+            p['tx'] = float(muQ[0] - muP[0])
+            p['ty'] = float(muQ[1] - muP[1])
+        # Coordinate descent refinement
+        step_rot = 4.0
+        step_xy = 6.0
+        step_scale = max(0.08 * float(p['scale']), 0.02)
+        best = self._eval_fit_error(p, pairs)
+        for _ in range(15):
+            improved = False
+            for key, step in (("yaw", step_rot), ("pitch", step_rot), ("roll", step_rot), ("tx", step_xy), ("ty", step_xy), ("scale", step_scale)):
+                base = float(p[key])
+                cands = [base - step, base + step]
+                if key == 'scale':
+                    cands = [max(1e-6, base - step), base + step]
+                for val in cands:
+                    p_try = dict(p); p_try[key] = val
+                    e = self._eval_fit_error(p_try, pairs)
+                    if e + 1e-6 < best:
+                        p = p_try; best = e; improved = True
+            step_rot *= 0.6; step_xy *= 0.6; step_scale *= 0.7
+            if not improved:
+                break
+        self._proj_params = p
+        self._recompute_projection()
 
     def _load_3d_model_path(self, path: str) -> bool:
         if parse_3d_xml is None or init_params_for_image is None:
@@ -339,6 +545,11 @@ class Annotator:
             self._recompute_projection()
             print(f"3D: Loaded {pts3d.shape[0]} pts from {path}", flush=True)
             self._managing_3d = True
+            # Ask for correspondences if auto-detected points are present
+            if self.points and len(self.points) >= 3:
+                self._input_pairs_mode = True
+                self._pairs_buffer = ""
+                print("3D: Enter correspondences fa_idx:model_idx (e.g., 30:10,36:42,45:50)", flush=True)
             return True
         except Exception as e:
             print(f"3D: Failed to load XML ({e})", flush=True)
@@ -477,7 +688,7 @@ class Annotator:
             cv2.imshow(self.window_name, disp)
             # Use waitKeyEx to capture extended keys (arrows)
             key = cv2.waitKeyEx(20)
-            # Handle inline path input mode first
+            # Handle inline input modes first
             if self._input_path_mode:
                 if key in (27,):  # Esc cancel
                     self._input_path_mode = False
@@ -500,6 +711,40 @@ class Annotator:
                     self._input_buffer += chr(key)
                     if len(self._input_buffer) > 512:
                         self._input_buffer = self._input_buffer[-512:]
+                    continue
+            if self._input_pairs_mode:
+                if key in (27,):  # Esc cancel
+                    self._input_pairs_mode = False
+                    print("3D: Mapping canceled", flush=True)
+                    continue
+                elif key in (13, 10):  # Enter confirm
+                    pairs = self._pairs_buffer.strip()
+                    if not pairs:
+                        self._input_pairs_mode = False
+                        continue
+                    ok, parsed = self._parse_pairs(pairs)
+                    if ok and parsed and len(parsed) >= 3:
+                        self._fa_model_pairs = self._normalize_pairs_orientation(parsed)
+                        self._input_pairs_mode = False
+                        self._pairs_buffer = ""
+                        print(f"3D: Mapping set with {len(parsed)} pairs", flush=True)
+                        # If already managing 3D and have detection, auto-fit now
+                        if self._managing_3d and self.points and len(self.points) >= 3:
+                            try:
+                                self._auto_fit_from_pairs(self._fa_model_pairs)
+                            except Exception:
+                                pass
+                    else:
+                        print("3D: Invalid mapping; need >=3 valid pairs like 30:10,36:42,45:50", flush=True)
+                    continue
+                elif key in (8, 255):  # Backspace/Delete
+                    if self._pairs_buffer:
+                        self._pairs_buffer = self._pairs_buffer[:-1]
+                    continue
+                elif 32 <= key <= 126:
+                    self._pairs_buffer += chr(key)
+                    if len(self._pairs_buffer) > 512:
+                        self._pairs_buffer = self._pairs_buffer[-512:]
                     continue
             if key == 27:  # ESC
                 # On quit, close the window
@@ -581,10 +826,22 @@ class Annotator:
                         self._proj_params = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, "scale": 1.0, "tx": 0.0, "ty": 0.0, "center": self._model3d.mean(axis=0, keepdims=True)}
                     self._proj_axis = 'yaw'
                     self._managing_3d = True
-                    self._recompute_projection()
+                    # If we have correspondences and auto-detected points, auto-fit pose and scale
+                    if self._fa_model_pairs and self.points and len(self.points) >= 3:
+                        try:
+                            self._auto_fit_from_pairs(self._fa_model_pairs)
+                        except Exception as e:
+                            print(f"3D: auto-fit failed: {e}", flush=True)
+                    else:
+                        self._recompute_projection()
                     print("3D: Using cached model", flush=True)
                 else:
                     self._load_3d_model_dialog()
+            elif key in (ord('m'), ord('M')):
+                # Open mapping input at any time
+                self._input_pairs_mode = True
+                self._pairs_buffer = ""
+                print("3D: Enter correspondences fa_idx:model_idx (e.g., 30:10,36:42,45:50)", flush=True)
             elif key == ord('P'):
                 # Force choose a new model
                 self._load_3d_model_dialog()
