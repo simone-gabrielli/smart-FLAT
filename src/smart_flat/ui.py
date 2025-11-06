@@ -67,10 +67,6 @@ class Annotator:
         # Depth buffer per landmark
         self._z: List[float] = []        # current committed z (from FA or projection)
         self._proj_z: Optional[List[float]] = None  # z from current temp projection (for overlay / apply)
-    # Calibration subset (indices into landmark set). Default to stable anchors.
-    # You can toggle usage at runtime; requires n >= 3 valid correspondences.
-    self._calib_indices: List[int] = [30, 36, 45, 48, 54]
-    self._use_subset_calib: bool = True
 
     # --- Helpers for handling placeholders and subset progress ---
     @staticmethod
@@ -215,11 +211,11 @@ class Annotator:
         status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/{F.total_points()}  Faces: {len(self.faces)}"
         if self._managing_3d:
             if self._proj_mode == 'rotate':
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [S] match-scale  [I] idx-mode  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [C] confirm  [X] cancel"
             elif self._proj_mode == 'translate':
-                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [S] match-scale  [I] idx-mode  [C] confirm  [X] cancel"
+                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [C] confirm  [X] cancel"
             else:
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [S] match-scale  [I] idx-mode  [A] apply-missing  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [A] apply-missing  [C] confirm  [X] cancel"
             help1 = f"[3D] {mode_help}  [Z] undo  [Enter] commit  [Esc] quit"
         else:
             help1 = "[D] auto-3D  [P] load3D  [Z] undo  [Enter] commit  [Esc] quit"
@@ -234,8 +230,7 @@ class Annotator:
         cv2.putText(canvas, help1, (10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
         if self._managing_3d and self._proj_pts2d is not None and self._proj_params is not None:
             p = self._proj_params
-            idx_mode = "subset" if self._use_subset_calib else "all"
-            info = f"3D: mode={self._proj_mode} axis={self._proj_axis} yaw={p['yaw']:.1f} pitch={p['pitch']:.1f} roll={p['roll']:.1f} scale={p['scale']:.2f} tx={p['tx']:.0f} ty={p['ty']:.0f}  calib:{idx_mode}"
+            info = f"3D: mode={self._proj_mode} axis={self._proj_axis} yaw={p['yaw']:.1f} pitch={p['pitch']:.1f} roll={p['roll']:.1f} scale={p['scale']:.2f} tx={p['tx']:.0f} ty={p['ty']:.0f}"
             cv2.putText(canvas, info, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 220, 255), 1, cv2.LINE_AA)
 
         # Input overlay for manual 3D XML path
@@ -282,11 +277,7 @@ class Annotator:
             try:
                 if self._z and any(abs(v) > 1e-9 for v in self._z):
                     n = min(len(self._z), z_arr.shape[0])
-                    # Determine which indices to use for calibration
-                    if self._use_subset_calib:
-                        idxs = [i for i in self._calib_indices if i < n and abs(self._z[i]) > 1e-9]
-                    else:
-                        idxs = [i for i in range(n) if abs(self._z[i]) > 1e-9]
+                    idxs = [i for i in range(n) if abs(self._z[i]) > 1e-9]
                     # First: align sign if FA and projection trends are opposite
                     if len(idxs) >= 2:
                         import numpy as _np
@@ -307,8 +298,7 @@ class Annotator:
                         b = float(sol[1])
                         z_arr = a * z_arr + b
                         if self._dbg:
-                            used = idxs[:]
-                            print(f"[3D] z calibration a={a:.4f} b={b:.4f} using {len(idxs)} pts  idx={used}", flush=True)
+                            print(f"[3D] z calibration a={a:.4f} b={b:.4f} using {len(idxs)} pts", flush=True)
                     elif len(idxs) == 1 and abs(z_arr[idxs[0]]) > 1e-9:
                         a = float(self._z[idxs[0]] / z_arr[idxs[0]])
                         z_arr = a * z_arr
@@ -329,88 +319,6 @@ class Annotator:
             ys = pts2[:, 1]
             print(f"[3D] recompute: yaw={p['yaw']} pitch={p['pitch']} roll={p['roll']} scale={p['scale']} tx={p['tx']} ty={p['ty']}", flush=True)
             print(f"[3D] recompute: x[{xs.min():.1f},{xs.max():.1f}] y[{ys.min():.1f},{ys.max():.1f}] n={len(self._proj_pts2d)}", flush=True)
-
-    # --- Calibration utilities ---
-    def _get_valid_calib_indices(self) -> List[int]:
-        """Return indices usable for calibration based on current data and mode.
-        Requires: projected 2D set, current points (xy), and (optionally) z.
-        """
-        total = min(len(self.points), len(self._proj_pts2d) if self._proj_pts2d is not None else 0)
-        if total <= 0:
-            return []
-        if self._use_subset_calib:
-            idxs = [i for i in self._calib_indices if i < total and not self._is_placeholder(self.points[i])]
-        else:
-            idxs = [i for i in range(total) if not self._is_placeholder(self.points[i])]
-        return idxs
-
-    @staticmethod
-    def _estimate_xy_scale_tx_ty(P: np.ndarray, Q: np.ndarray) -> Tuple[float, float, float]:
-        """Estimate similarity scale and translation s, tx, ty to best align P -> Q in least squares.
-        P, Q: Nx2 arrays (float). Returns (s, tx, ty)."""
-        assert P.shape == Q.shape and P.shape[1] == 2
-        N = P.shape[0]
-        if N < 2:
-            return 1.0, 0.0, 0.0
-        muP = P.mean(axis=0)
-        muQ = Q.mean(axis=0)
-        P0 = P - muP
-        Q0 = Q - muQ
-        denom = float(np.sum(P0 * P0))
-        if denom < 1e-12:
-            return 1.0, float(muQ[0] - muP[0]), float(muQ[1] - muP[1])
-        s = float(np.sum(P0 * Q0) / denom)
-        tx = float(muQ[0] - s * muP[0])
-        ty = float(muQ[1] - s * muP[1])
-        return s, tx, ty
-
-    @staticmethod
-    def _estimate_z_linear(zp: np.ndarray, zt: np.ndarray) -> Tuple[float, float, bool]:
-        """Estimate z calibration zt ~= a*zp + b with optional sign flip on zp.
-        Returns (a, b, flipped).
-        """
-        assert zp.shape == zt.shape
-        if zp.size < 2:
-            return 1.0, 0.0, False
-        sgn = float(np.dot(zp, zt))
-        flipped = False
-        if sgn < 0:
-            zp = -zp
-            flipped = True
-        A = np.stack([zp, np.ones_like(zp)], axis=1)
-        sol, *_ = np.linalg.lstsq(A, zt, rcond=None)
-        a = float(sol[0])
-        b = float(sol[1])
-        return a, b, flipped
-
-    def _apply_match_scale(self) -> None:
-        """Use n>=3 corresponding points (model-projected vs auto-detected) to match scale and translation.
-        - Adjust 2D projection parameters: scale, tx, ty (least-squares over selected indices)
-        - Calibrate z via linear fit (a*z+b) using the same indices (applied implicitly on next recompute)
-        """
-        if not self._managing_3d or self._proj_params is None or self._proj_pts2d is None:
-            print("[3D] match-scale: 3D manage mode not active", flush=True)
-            return
-        idxs = self._get_valid_calib_indices()
-        if len(idxs) < 3:
-            print(f"[3D] match-scale: need >=3 valid points, have {len(idxs)}", flush=True)
-            return
-        # Build arrays
-        P = np.array([self._proj_pts2d[i] for i in idxs], dtype=np.float32)
-        Q = np.array([self.points[i] for i in idxs], dtype=np.float32)
-        s, tx, ty = self._estimate_xy_scale_tx_ty(P, Q)
-        # Update projection params
-        self._proj_params['scale'] = float(self._proj_params['scale']) * float(s)
-        self._proj_params['tx'] = float(self._proj_params['tx']) + float(tx)
-        self._proj_params['ty'] = float(self._proj_params['ty']) + float(ty)
-        # Recompute to refresh proj points and z
-        self._recompute_projection()
-        # Report
-        try:
-            used = idxs[:]
-            print(f"[3D] match-scale: n={len(idxs)} s*={s:.4f} tx+= {tx:.2f} ty+= {ty:.2f}  idx={used}", flush=True)
-        except Exception:
-            pass
 
     def _load_3d_model_path(self, path: str) -> bool:
         if parse_3d_xml is None or init_params_for_image is None:
@@ -690,13 +598,6 @@ class Annotator:
                 self._confirm_projection()
             elif self._managing_3d and key in (ord('x'),):
                 self._cancel_projection()
-            elif self._managing_3d and key in (ord('s'), ord('S')):
-                # Match scale/translation using selected indices
-                self._apply_match_scale()
-            elif self._managing_3d and key in (ord('i'), ord('I')):
-                self._use_subset_calib = not self._use_subset_calib
-                mode = "subset" if self._use_subset_calib else "all"
-                print(f"[3D] calib index mode: {mode}  default subset={self._calib_indices}", flush=True)
             elif self._managing_3d and key in (ord('1'),):
                 self._proj_axis = 'yaw'
             elif self._managing_3d and key in (ord('2'),):
