@@ -58,6 +58,10 @@ class Annotator:
         # input overlay (for 3D XML path when Tk is unavailable)
         self._input_path_mode = False
         self._input_buffer = ""
+        # 3D mouse drag state
+        self._drag3d_kind: Optional[str] = None  # 'rotate' | 'translate' | None
+        self._drag3d_anchor: Optional[Tuple[int, int]] = None
+        self._drag3d_params0: Optional[dict] = None
 
     # --- Helpers for handling placeholders and subset progress ---
     @staticmethod
@@ -191,11 +195,11 @@ class Annotator:
         status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/{F.total_points()}  Faces: {len(self.faces)}"
         if self._managing_3d:
             if self._proj_mode == 'rotate':
-                mode_help = "[R] rotation  [1/2/3] yaw/pitch/roll  [Arrows] rotate  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [C] confirm  [X] cancel"
             elif self._proj_mode == 'translate':
-                mode_help = "[T] translation  [Arrows] move  [+/-] scale  [C] confirm  [X] cancel"
+                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [C] confirm  [X] cancel"
             else:
-                mode_help = "[R] rotation-mode  [T] translation-mode  [A] apply-missing  [C] confirm  [X] cancel"
+                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [A] apply-missing  [C] confirm  [X] cancel"
             help1 = f"[3D] {mode_help}  [Z] undo  [Enter] commit  [Esc] quit"
         else:
             help1 = "[L-Click] add  [Middle-Drag] move (Right-Drag alt)  [D] auto  [P] load3D  [Z] undo  [Enter] commit  [Esc] quit"
@@ -333,6 +337,44 @@ class Annotator:
         if self.orig_img is None:
             return
         ox, oy = self._to_orig(x, y)
+
+        # 3D manage mode: use mouse to adjust 3D transform instead of editing points
+        if self._managing_3d and self._proj_params is not None:
+            ROT_PER_PX = 0.25  # degrees per pixel
+            MOVE_PER_PX = 1.0  # translation pixels per pixel
+
+            if event == cv2.EVENT_LBUTTONDOWN:
+                # Begin rotation drag
+                self._drag3d_kind = 'rotate'
+                self._drag3d_anchor = (ox, oy)
+                self._drag3d_params0 = dict(self._proj_params)
+            elif event == cv2.EVENT_MBUTTONDOWN:
+                # Begin translation drag
+                self._drag3d_kind = 'translate'
+                self._drag3d_anchor = (ox, oy)
+                self._drag3d_params0 = dict(self._proj_params)
+            elif event == cv2.EVENT_MOUSEMOVE and self._drag3d_kind and self._drag3d_anchor and self._drag3d_params0:
+                dx = ox - self._drag3d_anchor[0]
+                dy = oy - self._drag3d_anchor[1]
+                if self._drag3d_kind == 'rotate':
+                    # Shift modifies to roll; otherwise yaw/pitch from dx/dy
+                    if flags & cv2.EVENT_FLAG_SHIFTKEY:
+                        self._proj_params['roll'] = float(self._drag3d_params0['roll']) + dx * ROT_PER_PX
+                    else:
+                        self._proj_params['yaw'] = float(self._drag3d_params0['yaw']) + dx * ROT_PER_PX
+                        self._proj_params['pitch'] = float(self._drag3d_params0['pitch']) - dy * ROT_PER_PX
+                    self._recompute_projection()
+                elif self._drag3d_kind == 'translate':
+                    self._proj_params['tx'] = float(self._drag3d_params0['tx']) + dx * MOVE_PER_PX
+                    self._proj_params['ty'] = float(self._drag3d_params0['ty']) + dy * MOVE_PER_PX
+                    self._recompute_projection()
+            elif event in (cv2.EVENT_LBUTTONUP, cv2.EVENT_MBUTTONUP):
+                self._drag3d_kind = None
+                self._drag3d_anchor = None
+                self._drag3d_params0 = None
+            return  # do not fall through to point editing while managing 3D
+
+        # Default behavior: point editing
         if event == cv2.EVENT_LBUTTONDOWN:
             # Left-click: fill the first globally missing index (no per-category restriction)
             if self._can_add_point():
@@ -536,12 +578,12 @@ class Annotator:
                     elif key in (65364, 2621440):  # down
                         self._proj_params['ty'] = float(self._proj_params['ty']) + MOVE_STEP
                     self._recompute_projection()
-            # Scale only in translate mode
-            elif self._managing_3d and self._proj_mode == 'translate' and key in (ord('-'), ord('_')):
+            # Scale with +/- in any 3D mode (include numpad +/-, common keycodes 107/109)
+            elif self._managing_3d and key in (ord('-'), ord('_'), 109):
                 if self._proj_params is not None:
                     self._proj_params['scale'] = float(self._proj_params['scale']) * 0.95
                     self._recompute_projection()
-            elif self._managing_3d and self._proj_mode == 'translate' and key in (ord('+'), ord('=')):
+            elif self._managing_3d and key in (ord('+'), ord('='), 107):
                 if self._proj_params is not None:
                     self._proj_params['scale'] = float(self._proj_params['scale']) * 1.05
                     self._recompute_projection()
