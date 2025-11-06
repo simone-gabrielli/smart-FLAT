@@ -50,12 +50,9 @@ class Annotator:
         self._model3d = None  # type: Optional[np.ndarray]
         self._proj_params = None  # type: Optional[dict]
         self._proj_pts2d = None  # type: Optional[List[Tuple[int, int]]]
-        self._proj_axis = 'yaw'  # current axis to tweak: 'yaw'|'pitch'|'roll'
         self._managing_3d = False  # Only show controls and overlay when managing a loaded 3D model
         # Debug toggle for verbose prints
         self._dbg = False
-        # 3D mode: 'none' | 'rotate' | 'translate'
-        self._proj_mode = 'none'
         self._model3d_path: Optional[str] = None  # remember last loaded XML path
         # input overlay (for 3D XML path when Tk is unavailable)
         self._input_path_mode = False
@@ -214,13 +211,8 @@ class Annotator:
         within = self._subset_filled_count(subset)
         status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/{F.total_points()}  Faces: {len(self.faces)}"
         if self._managing_3d:
-            if self._proj_mode == 'rotate':
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Arrows] rotate  [+/-] scale  [M] map-idx  [C] confirm  [X] cancel"
-            elif self._proj_mode == 'translate':
-                mode_help = "[Mouse M-drag] translate  [Arrows] move  [+/-] scale  [M] map-idx  [C] confirm  [X] cancel"
-            else:
-                mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [M] map-idx  [A] apply-missing  [C] confirm  [X] cancel"
-            help1 = f"[3D] {mode_help}  [Z] undo  [Enter] commit  [Esc] quit"
+            mode_help = "[Mouse L-drag] rotate (Shift=roll)  [Mouse M-drag] translate  [+/-] scale  [M] map-idx  [Enter] confirm  [Esc] cancel"
+            help1 = f"[3D] {mode_help}  [Z] undo"
         else:
             help1 = "[D] auto-3D  [P] load3D  [Z] undo  [Enter] commit  [Esc] quit"
         overlay = canvas.copy()
@@ -234,7 +226,7 @@ class Annotator:
         cv2.putText(canvas, help1, (10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
         if self._managing_3d and self._proj_pts2d is not None and self._proj_params is not None:
             p = self._proj_params
-            info = f"3D: mode={self._proj_mode} axis={self._proj_axis} yaw={p['yaw']:.1f} pitch={p['pitch']:.1f} roll={p['roll']:.1f} scale={p['scale']:.2f} tx={p['tx']:.0f} ty={p['ty']:.0f}"
+            info = f"3D: yaw={p['yaw']:.1f} pitch={p['pitch']:.1f} roll={p['roll']:.1f} scale={p['scale']:.2f} tx={p['tx']:.0f} ty={p['ty']:.0f}"
             cv2.putText(canvas, info, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 220, 255), 1, cv2.LINE_AA)
 
         # Input overlay for manual 3D XML path
@@ -541,7 +533,6 @@ class Annotator:
                 self._proj_params = init_params_for_image(self.orig_img.shape, pts3d)
             else:
                 self._proj_params = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, "scale": 1.0, "tx": 0.0, "ty": 0.0, "center": pts3d.mean(axis=0, keepdims=True)}
-            self._proj_axis = 'yaw'
             self._recompute_projection()
             print(f"3D: Loaded {pts3d.shape[0]} pts from {path}", flush=True)
             self._managing_3d = True
@@ -747,11 +738,19 @@ class Annotator:
                         self._pairs_buffer = self._pairs_buffer[-512:]
                     continue
             if key == 27:  # ESC
+                if self._managing_3d:
+                    # Cancel 3D projection and stay in annotator
+                    self._cancel_projection()
+                    continue
                 # On quit, close the window
                 cv2.destroyWindow(self.window_name)
                 self._window_created = False
                 return "quit", None
             elif key in (13, 10):  # Enter
+                if self._managing_3d:
+                    # Confirm 3D projection application
+                    self._confirm_projection()
+                    continue
                 # Commit only when all points are filled (no placeholders)
                 all_filled = all(self._is_index_filled(i) for i in range(F.total_points()))
                 if all_filled:
@@ -824,7 +823,6 @@ class Annotator:
                         self._proj_params = init_params_for_image(self.orig_img.shape, self._model3d)
                     else:
                         self._proj_params = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, "scale": 1.0, "tx": 0.0, "ty": 0.0, "center": self._model3d.mean(axis=0, keepdims=True)}
-                    self._proj_axis = 'yaw'
                     self._managing_3d = True
                     # If we have correspondences and auto-detected points, auto-fit pose and scale
                     if self._fa_model_pairs and self.points and len(self.points) >= 3:
@@ -848,51 +846,10 @@ class Annotator:
             elif key in (ord('v'),):
                 self._dbg = not self._dbg
                 print(f"[3D] debug={'ON' if self._dbg else 'OFF'}  managing={self._managing_3d}  pts2d={'set' if self._proj_pts2d is not None else 'None'}", flush=True)
-            # 3D manage mode controls
-            elif self._managing_3d and key in (ord('a'),):
-                self._apply_projection_fill_missing()
-            elif self._managing_3d and key in (ord('c'),):
-                self._confirm_projection()
-            elif self._managing_3d and key in (ord('x'),):
-                self._cancel_projection()
-            elif self._managing_3d and key in (ord('1'),):
-                self._proj_axis = 'yaw'
-            elif self._managing_3d and key in (ord('2'),):
-                self._proj_axis = 'pitch'
-            elif self._managing_3d and key in (ord('3'),):
-                self._proj_axis = 'roll'
-            elif self._managing_3d and key in (ord('r'),):
-                self._proj_mode = 'rotate'
-            elif self._managing_3d and key in (ord('t'),):
-                self._proj_mode = 'translate'
             # Optional: Shift+R to reset parameters
             elif self._managing_3d and key in (ord('R'),):
                 if self._model3d is not None and self.orig_img is not None and init_params_for_image is not None:
                     self._proj_params = init_params_for_image(self.orig_img.shape, self._model3d)
-                    self._recompute_projection()
-            # Extended keys: arrows for rotate or translate (support X11 and Windows key codes)
-            elif self._managing_3d and key in (65361, 65362, 65363, 65364, 2424832, 2490368, 2555904, 2621440):  # left, up, right, down
-                if self._proj_params is None:
-                    continue
-                ROT_STEP = 2.0
-                MOVE_STEP = 5.0
-                if self._proj_mode == 'rotate':
-                    delta = 0.0
-                    if key in (65361, 2424832, 65364, 2621440):  # left or down
-                        delta = -ROT_STEP
-                    elif key in (65363, 2555904, 65362, 2490368):  # right or up
-                        delta = ROT_STEP
-                    self._proj_params[self._proj_axis] = float(self._proj_params[self._proj_axis]) + delta
-                    self._recompute_projection()
-                elif self._proj_mode == 'translate':
-                    if key in (65361, 2424832):  # left
-                        self._proj_params['tx'] = float(self._proj_params['tx']) - MOVE_STEP
-                    elif key in (65363, 2555904):  # right
-                        self._proj_params['tx'] = float(self._proj_params['tx']) + MOVE_STEP
-                    elif key in (65362, 2490368):  # up
-                        self._proj_params['ty'] = float(self._proj_params['ty']) - MOVE_STEP
-                    elif key in (65364, 2621440):  # down
-                        self._proj_params['ty'] = float(self._proj_params['ty']) + MOVE_STEP
                     self._recompute_projection()
             # Scale with +/- in any 3D mode (include numpad +/-, common keycodes 107/109)
             elif self._managing_3d and key in (ord('-'), ord('_'), 109):
@@ -903,6 +860,5 @@ class Annotator:
                 if self._proj_params is not None:
                     self._proj_params['scale'] = float(self._proj_params['scale']) * 1.05
                     self._recompute_projection()
-            elif key != -1:
-                print(f"Unknown key: {key}", flush=True)
+            # Ignore other keys silently to reduce noise
         # Unreachable
