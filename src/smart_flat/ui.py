@@ -2,7 +2,28 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+import os
 from typing import List, Optional, Tuple
+
+try:
+    # Optional, used for file dialog when loading 3D model XML
+    import tkinter as _tk
+    from tkinter import filedialog as _fd
+    _TK_AVAILABLE = True
+except Exception:
+    _TK_AVAILABLE = False
+
+try:
+    from smart_flat.three_d import (
+        parse_3d_xml,
+        project_weak_perspective,
+        init_params_for_image,
+    )
+except Exception:
+    # Fallback: local import path if mirrored in this package (not present by default)
+    parse_3d_xml = None  # type: ignore
+    project_weak_perspective = None  # type: ignore
+    init_params_for_image = None  # type: ignore
 
 from . import features as F
 
@@ -23,6 +44,20 @@ class Annotator:
         self._det_idx: int = -1
         self._window_created: bool = False
         self.radius = 2
+        # 3D projection state
+        self._model3d = None  # type: Optional[np.ndarray]
+        self._proj_params = None  # type: Optional[dict]
+        self._proj_pts2d = None  # type: Optional[List[Tuple[int, int]]]
+        self._proj_axis = 'yaw'  # current axis to tweak: 'yaw'|'pitch'|'roll'
+        self._managing_3d = False  # Only show controls and overlay when managing a loaded 3D model
+        # Debug toggle for verbose prints
+        self._dbg = False
+        # 3D mode: 'none' | 'rotate' | 'translate'
+        self._proj_mode = 'none'
+        self._model3d_path: Optional[str] = None  # remember last loaded XML path
+        # input overlay (for 3D XML path when Tk is unavailable)
+        self._input_path_mode = False
+        self._input_buffer = ""
 
     # --- Helpers for handling placeholders and subset progress ---
     @staticmethod
@@ -95,12 +130,18 @@ class Annotator:
         s = F.FEATURES[subset_idx]
         return self._subset_is_complete(s)
 
+    def _all_filled(self) -> bool:
+        return all(self._is_index_filled(i) for i in range(F.total_points()))
+
+    def _first_missing_global(self) -> Optional[int]:
+        for i in range(F.total_points()):
+            if not self._is_index_filled(i):
+                return i
+        return None
+
     def _can_add_point(self) -> bool:
-        s = self._current_subset()
-        # Add allowed if there's any missing in current subset or we still haven't reached total length
-        has_missing_in_subset = not self._subset_is_complete(s)
-        not_full_length = len(self.points) < F.total_points()
-        return has_missing_in_subset or not_full_length
+        # Global rule: allow adding if not all indices are filled yet
+        return not self._all_filled()
 
     def _nearest_point(self, x: int, y: int, thresh: int = 8) -> Optional[int]:
         best_idx = None
@@ -137,43 +178,167 @@ class Annotator:
             cv2.circle(canvas, (x, y), self.radius, color, thickness=-1, lineType=cv2.LINE_AA)
             cv2.putText(canvas, str(i), (x + 4, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.2, color, 1, cv2.LINE_AA)
 
+        # Overlay projected 3D points if present and in manage mode
+        if self._managing_3d and self._proj_pts2d is not None:
+            for i, (x, y) in enumerate(self._proj_pts2d):
+                cv2.circle(canvas, (x, y), max(1, self.radius), (255, 255, 0), thickness=1, lineType=cv2.LINE_AA)
+                cv2.putText(canvas, str(i), (x + 3, y + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 0), 1, cv2.LINE_AA)
+
         # Status overlay
         subset_idx = self._current_subset_index()
         subset = F.FEATURES[subset_idx]
         within = self._subset_filled_count(subset)
         status = f"Feature: {subset.name} ({within}/{subset.count})  Total: {len(self.points)}/{F.total_points()}  Faces: {len(self.faces)}"
-        help1 = "[L-Click] add  [Middle-Drag] move (Right-Drag alt)  [D] auto-detect  [Z] undo  [Space] next  [Backspace] prev  [Enter] commit/finish  [Esc] quit"
+        if self._managing_3d:
+            if self._proj_mode == 'rotate':
+                mode_help = "[R] rotation  [1/2/3] yaw/pitch/roll  [Arrows] rotate  [C] confirm  [X] cancel"
+            elif self._proj_mode == 'translate':
+                mode_help = "[T] translation  [Arrows] move  [+/-] scale  [C] confirm  [X] cancel"
+            else:
+                mode_help = "[R] rotation-mode  [T] translation-mode  [A] apply-missing  [C] confirm  [X] cancel"
+            help1 = f"[3D] {mode_help}  [Z] undo  [Enter] commit  [Esc] quit"
+        else:
+            help1 = "[L-Click] add  [Middle-Drag] move (Right-Drag alt)  [D] auto  [P] load3D  [Z] undo  [Enter] commit  [Esc] quit"
         overlay = canvas.copy()
-        cv2.rectangle(overlay, (0, 0), (overlay.shape[1], 40), (0, 0, 0), -1)
+        top_bar_h = 40
+        if self._managing_3d and self._proj_pts2d is not None and self._proj_params is not None:
+            top_bar_h = 60
+        cv2.rectangle(overlay, (0, 0), (overlay.shape[1], top_bar_h), (0, 0, 0), -1)
         alpha = 0.5
         canvas = cv2.addWeighted(overlay, alpha, canvas, 1 - alpha, 0)
         cv2.putText(canvas, status, (10, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.putText(canvas, help1, (10, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
+        if self._managing_3d and self._proj_pts2d is not None and self._proj_params is not None:
+            p = self._proj_params
+            info = f"3D: mode={self._proj_mode} axis={self._proj_axis} yaw={p['yaw']:.1f} pitch={p['pitch']:.1f} roll={p['roll']:.1f} scale={p['scale']:.2f} tx={p['tx']:.0f} ty={p['ty']:.0f}"
+            cv2.putText(canvas, info, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 220, 255), 1, cv2.LINE_AA)
+
+        # Input overlay for manual 3D XML path
+        if self._input_path_mode:
+            h, w = canvas.shape[:2]
+            box_h = 60
+            cv2.rectangle(canvas, (0, h - box_h), (w, h), (0, 0, 0), -1)
+            prompt = "Enter 3D XML path (Enter=OK, Esc=cancel):"
+            cv2.putText(canvas, prompt, (10, h - box_h + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1, cv2.LINE_AA)
+            shown = self._input_buffer[-80:]
+            cv2.putText(canvas, shown + "|", (10, h - box_h + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 200), 1, cv2.LINE_AA)
 
         if self.window_scale != 1.0:
             canvas = cv2.resize(canvas, None, fx=self.window_scale, fy=self.window_scale, interpolation=cv2.INTER_LINEAR)
         return canvas
+
+    def _recompute_projection(self) -> None:
+        if self._model3d is None or self._proj_params is None or self.orig_img is None or project_weak_perspective is None:
+            self._proj_pts2d = None
+            return
+        p = self._proj_params
+        pts2 = project_weak_perspective(
+            self._model3d,
+            yaw=float(p["yaw"]),
+            pitch=float(p["pitch"]),
+            roll=float(p["roll"]),
+            scale=float(p["scale"]),
+            tx=float(p["tx"]),
+            ty=float(p["ty"]),
+            center=p.get("center"),
+        )
+        h, w = self.orig_img.shape[:2]
+        pts2[:, 0] = np.clip(pts2[:, 0], 0, w - 1)
+        pts2[:, 1] = np.clip(pts2[:, 1], 0, h - 1)
+        self._proj_pts2d = [(int(round(x)), int(round(y))) for x, y in pts2]
+        if self._dbg:
+            xs = pts2[:, 0]
+            ys = pts2[:, 1]
+            print(f"[3D] recompute: yaw={p['yaw']} pitch={p['pitch']} roll={p['roll']} scale={p['scale']} tx={p['tx']} ty={p['ty']}", flush=True)
+            print(f"[3D] recompute: x[{xs.min():.1f},{xs.max():.1f}] y[{ys.min():.1f},{ys.max():.1f}] n={len(self._proj_pts2d)}", flush=True)
+
+    def _load_3d_model_path(self, path: str) -> bool:
+        if parse_3d_xml is None or init_params_for_image is None:
+            print("3D: three_d utilities not available", flush=True)
+            return False
+        try:
+            pts3d = parse_3d_xml(path)
+            if pts3d.shape[0] == 0:
+                print("3D XML: no points parsed", flush=True)
+                return False
+            self._model3d = pts3d
+            self._model3d_path = path
+            if self.orig_img is not None:
+                self._proj_params = init_params_for_image(self.orig_img.shape, pts3d)
+            else:
+                self._proj_params = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, "scale": 1.0, "tx": 0.0, "ty": 0.0, "center": pts3d.mean(axis=0, keepdims=True)}
+            self._proj_axis = 'yaw'
+            self._recompute_projection()
+            print(f"3D: Loaded {pts3d.shape[0]} pts from {path}", flush=True)
+            self._managing_3d = True
+            return True
+        except Exception as e:
+            print(f"3D: Failed to load XML ({e})", flush=True)
+            return False
+
+    def _load_3d_model_dialog(self) -> None:
+        path: Optional[str] = None
+        if _TK_AVAILABLE:
+            try:
+                root = _tk.Tk()
+                root.withdraw()
+                root.attributes('-topmost', True)
+                path = _fd.askopenfilename(title="Select 3D landmarks XML", filetypes=[("XML files", "*.xml"), ("All files", "*.*")])
+                root.destroy()
+            except Exception:
+                path = None
+        if not path:
+            if not _TK_AVAILABLE:
+                # Enable inline path entry mode
+                self._input_path_mode = True
+                self._input_buffer = ""
+                print("3D: Type path and press Enter", flush=True)
+            else:
+                print("3D: No file selected", flush=True)
+            return
+        self._load_3d_model_path(path)
+
+    def _apply_projection_fill_missing(self) -> None:
+        if self._proj_pts2d is None:
+            return
+        expected = F.total_points()
+        n_avail = min(len(self._proj_pts2d), expected)
+        # Fill any globally missing indices by their id (index), skipping those already set
+        self._push_history()
+        for idx in range(n_avail):
+            if not self._is_index_filled(idx):
+                x, y = self._proj_pts2d[idx]
+                self._set_point(idx, x, y)
+
+    def _confirm_projection(self) -> None:
+        """Apply projected points to fill missing, then exit 3D manage mode."""
+        if self._proj_pts2d is None:
+            return
+        self._apply_projection_fill_missing()
+        # Keep cached model; clear only transient projection state and leave manage mode
+        self._proj_params = None
+        self._proj_pts2d = None
+        self._managing_3d = False
+        print("3D: Confirmed and applied", flush=True)
+
+    def _cancel_projection(self) -> None:
+        """Discard 3D projection and exit manage mode."""
+        # Keep cached model; clear only transient projection state
+        self._proj_params = None
+        self._proj_pts2d = None
+        self._managing_3d = False
+        print("3D: Canceled", flush=True)
 
     def _mouse_cb(self, event, x, y, flags, param):
         if self.orig_img is None:
             return
         ox, oy = self._to_orig(x, y)
         if event == cv2.EVENT_LBUTTONDOWN:
-            # Left-click: fill the next missing point within the current subset; if none, append next
+            # Left-click: fill the first globally missing index (no per-category restriction)
             if self._can_add_point():
                 self._push_history()
-                subset = self._current_subset()
-                # Find first missing index in this subset
-                target_idx = None
-                for i in self._subset_indices(subset):
-                    if not self._is_index_filled(i):
-                        target_idx = i
-                        break
-                if target_idx is None:
-                    # No missing in subset: append if not full
-                    if len(self.points) < F.total_points():
-                        self.points.append((ox, oy))
-                else:
+                target_idx = self._first_missing_global()
+                if target_idx is not None:
                     self._set_point(target_idx, ox, oy)
         elif event == cv2.EVENT_RBUTTONDOWN:
             # Start drag if right-click near an existing point
@@ -227,7 +392,32 @@ class Annotator:
         while True:
             disp = self._draw()
             cv2.imshow(self.window_name, disp)
-            key = cv2.waitKey(20) & 0xFF
+            # Use waitKeyEx to capture extended keys (arrows)
+            key = cv2.waitKeyEx(20)
+            # Handle inline path input mode first
+            if self._input_path_mode:
+                if key in (27,):  # Esc cancel
+                    self._input_path_mode = False
+                    print("3D: Canceled", flush=True)
+                    continue
+                elif key in (13, 10):  # Enter confirm
+                    path = self._input_buffer.strip().strip('"')
+                    if path and os.path.exists(path):
+                        self._load_3d_model_path(path)
+                        self._input_path_mode = False
+                        self._input_buffer = ""
+                    else:
+                        print("3D: Path not found", flush=True)
+                    continue
+                elif key in (8, 255):  # Backspace/Delete
+                    if self._input_buffer:
+                        self._input_buffer = self._input_buffer[:-1]
+                    continue
+                elif 32 <= key <= 126:
+                    self._input_buffer += chr(key)
+                    if len(self._input_buffer) > 512:
+                        self._input_buffer = self._input_buffer[-512:]
+                    continue
             if key == 27:  # ESC
                 # On quit, close the window
                 cv2.destroyWindow(self.window_name)
@@ -268,7 +458,7 @@ class Annotator:
                         from .auto_detect import detect_landmarks
                         faces = detect_landmarks(self.orig_img)
                         if not faces:
-                            print("Auto-detect: no faces found")
+                            print("Auto-detect: no faces found", flush=True)
                             continue
                         self._detected_faces = faces
                         self._det_idx = 0
@@ -278,7 +468,83 @@ class Annotator:
                     # Apply current detected face
                     self._push_history()
                     self.points = self._detected_faces[self._det_idx][:]
+                    print(f"Auto: face {self._det_idx+1}/{len(self._detected_faces)}", flush=True)
                 except ImportError as e:
-                    print(str(e))
-
+                    print("Auto-detect not available", flush=True)
+            elif key == ord('p'):
+                # Reuse cached model if available; otherwise open dialog
+                if self._model3d is not None:
+                    if self.orig_img is not None and init_params_for_image is not None:
+                        self._proj_params = init_params_for_image(self.orig_img.shape, self._model3d)
+                    else:
+                        self._proj_params = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, "scale": 1.0, "tx": 0.0, "ty": 0.0, "center": self._model3d.mean(axis=0, keepdims=True)}
+                    self._proj_axis = 'yaw'
+                    self._managing_3d = True
+                    self._recompute_projection()
+                    print("3D: Using cached model", flush=True)
+                else:
+                    self._load_3d_model_dialog()
+            elif key == ord('P'):
+                # Force choose a new model
+                self._load_3d_model_dialog()
+            elif key in (ord('v'),):
+                self._dbg = not self._dbg
+                print(f"[3D] debug={'ON' if self._dbg else 'OFF'}  managing={self._managing_3d}  pts2d={'set' if self._proj_pts2d is not None else 'None'}", flush=True)
+            # 3D manage mode controls
+            elif self._managing_3d and key in (ord('a'),):
+                self._apply_projection_fill_missing()
+            elif self._managing_3d and key in (ord('c'),):
+                self._confirm_projection()
+            elif self._managing_3d and key in (ord('x'),):
+                self._cancel_projection()
+            elif self._managing_3d and key in (ord('1'),):
+                self._proj_axis = 'yaw'
+            elif self._managing_3d and key in (ord('2'),):
+                self._proj_axis = 'pitch'
+            elif self._managing_3d and key in (ord('3'),):
+                self._proj_axis = 'roll'
+            elif self._managing_3d and key in (ord('r'),):
+                self._proj_mode = 'rotate'
+            elif self._managing_3d and key in (ord('t'),):
+                self._proj_mode = 'translate'
+            # Optional: Shift+R to reset parameters
+            elif self._managing_3d and key in (ord('R'),):
+                if self._model3d is not None and self.orig_img is not None and init_params_for_image is not None:
+                    self._proj_params = init_params_for_image(self.orig_img.shape, self._model3d)
+                    self._recompute_projection()
+            # Extended keys: arrows for rotate or translate (support X11 and Windows key codes)
+            elif self._managing_3d and key in (65361, 65362, 65363, 65364, 2424832, 2490368, 2555904, 2621440):  # left, up, right, down
+                if self._proj_params is None:
+                    continue
+                ROT_STEP = 2.0
+                MOVE_STEP = 5.0
+                if self._proj_mode == 'rotate':
+                    delta = 0.0
+                    if key in (65361, 2424832, 65364, 2621440):  # left or down
+                        delta = -ROT_STEP
+                    elif key in (65363, 2555904, 65362, 2490368):  # right or up
+                        delta = ROT_STEP
+                    self._proj_params[self._proj_axis] = float(self._proj_params[self._proj_axis]) + delta
+                    self._recompute_projection()
+                elif self._proj_mode == 'translate':
+                    if key in (65361, 2424832):  # left
+                        self._proj_params['tx'] = float(self._proj_params['tx']) - MOVE_STEP
+                    elif key in (65363, 2555904):  # right
+                        self._proj_params['tx'] = float(self._proj_params['tx']) + MOVE_STEP
+                    elif key in (65362, 2490368):  # up
+                        self._proj_params['ty'] = float(self._proj_params['ty']) - MOVE_STEP
+                    elif key in (65364, 2621440):  # down
+                        self._proj_params['ty'] = float(self._proj_params['ty']) + MOVE_STEP
+                    self._recompute_projection()
+            # Scale only in translate mode
+            elif self._managing_3d and self._proj_mode == 'translate' and key in (ord('-'), ord('_')):
+                if self._proj_params is not None:
+                    self._proj_params['scale'] = float(self._proj_params['scale']) * 0.95
+                    self._recompute_projection()
+            elif self._managing_3d and self._proj_mode == 'translate' and key in (ord('+'), ord('=')):
+                if self._proj_params is not None:
+                    self._proj_params['scale'] = float(self._proj_params['scale']) * 1.05
+                    self._recompute_projection()
+            elif key != -1:
+                print(f"Unknown key: {key}", flush=True)
         # Unreachable

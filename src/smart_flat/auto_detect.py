@@ -36,7 +36,7 @@ def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tupl
     if not hasattr(detect_landmarks, "_fa"):
         device = "cuda" if getattr(torch, "cuda", None) and torch.cuda.is_available() else "cpu"
         detect_landmarks._fa = face_alignment.FaceAlignment(  # type: ignore[attr-defined]
-            face_alignment.LandmarksType.TWO_D,
+            face_alignment.LandmarksType.THREE_D,
             flip_input=False,
             device=device,
         )
@@ -59,7 +59,7 @@ def detect_landmarks(img_bgr: np.ndarray, max_faces: int = 10) -> List[List[Tupl
             if i in empty_set:
                 # leave placeholder (0,0)
                 continue
-            x, y = p[i]
+            x, y, z = p[i]
             ix = int(round(float(x)))
             iy = int(round(float(y)))
             if ix < 0 or iy < 0 or ix >= W or iy >= H:
