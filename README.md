@@ -64,3 +64,19 @@ The first iteration of face_alignment may take some seconds.
 - The bounding box is computed from the 68 points with a small padding and clipped to image boundaries.
 - Images are processed in natural filename order; supported extensions: .jpg, .jpeg, .png, .bmp
 - Re-running with the same `--output` will resume and skip already-labelled images.
+
+## 3D projection and depth (advanced)
+The tool can optionally project a 3D landmarks model and commit depth per landmark in the output XML.
+
+- Press P to load a 3D landmarks XML (or reuse the last one), then adjust pose/scale/translation:
+  - Mouse left-drag: rotate (hold Shift to roll)
+  - Mouse middle-drag: translate
+  - +/-: scale
+  - M: enter correspondences mapping (fa_idx:model_idx, comma-separated)
+  - Enter: confirm projection (fills 2D where missing and commits depth z for all points)
+  - Esc: cancel projection
+  - V: toggle verbose debug output
+
+Scale and pose can be auto-fitted using n≥3 correspondences you enter with M; the projection auto-aligns using a coordinate-descent refinement.
+
+Depth z from the projection is automatically calibrated to the auto-detected depth (when available) via a robust linear fit with sign alignment.
