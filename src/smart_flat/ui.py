@@ -588,6 +588,23 @@ class Annotator:
             return
         # Cache current pose parameters and mapping for this image
         if self._proj_params is not None:
+            # Normalize center to a flat list of 3 floats (handles arrays with shape (1,3) or (3,))
+            center_val = self._proj_params.get(
+                "center",
+                (self._model3d.mean(axis=0) if self._model3d is not None else [0.0, 0.0, 0.0]),
+            )
+            try:
+                arr = np.asarray(center_val).reshape(-1)
+                center_list = [float(arr[i]) if i < arr.size else 0.0 for i in range(3)]
+            except Exception:
+                # Fallback: coerce to iterable then to floats
+                try:
+                    center_list = [float(x) for x in center_val][:3]
+                    while len(center_list) < 3:
+                        center_list.append(0.0)
+                except Exception:
+                    center_list = [0.0, 0.0, 0.0]
+
             self._last_pose = {
                 "yaw": float(self._proj_params.get("yaw", 0.0)),
                 "pitch": float(self._proj_params.get("pitch", 0.0)),
@@ -595,7 +612,7 @@ class Annotator:
                 "scale": float(self._proj_params.get("scale", 1.0)),
                 "tx": float(self._proj_params.get("tx", 0.0)),
                 "ty": float(self._proj_params.get("ty", 0.0)),
-                "center": [float(c) for c in self._proj_params.get("center", self._model3d.mean(axis=0) if self._model3d is not None else [0.0, 0.0, 0.0])],
+                "center": center_list,
                 "model_xml": self._model3d_path,
                 "mapping": list(self._fa_model_pairs) if self._fa_model_pairs else [],
             }
