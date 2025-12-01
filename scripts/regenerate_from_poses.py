@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Regenerate annotations from pose cache.
+
+Usage examples:
+
+# Regenerate XML using stored model paths and poses
+python scripts/regenerate_from_poses.py --dataset dataset.xml --out new_dataset.xml
+
+# Regenerate using a single replacement model for all poses
+python scripts/regenerate_from_poses.py --dataset dataset.xml --model new_glasses.xml --out new_dataset.xml
+
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from typing import Dict, List, Tuple, Optional
+
+import numpy as np
+
+from smart_flat import xml_writer, coco_writer
+from smart_flat import pose_cache as _pose_cache
+from smart_flat.three_d import parse_3d_xml, project_weak_perspective, euler_degrees_to_matrix
+
+
+def _bbox_from_points(pts: List[Tuple[int, int]], img_shape: Tuple[int, int, int], pad: int = 5):
+    filtered = [(x, y) for (x, y) in pts if not (x == 0 and y == 0)]
+    if not filtered:
+        h, w = img_shape[:2]
+        return 0, 0, w, h
+    xs = [p[0] for p in filtered]
+    ys = [p[1] for p in filtered]
+    minx, maxx = min(xs), max(xs)
+    miny, maxy = min(ys), max(ys)
+    h, w = img_shape[:2]
+    left = max(0, minx - pad)
+    top = max(0, miny - pad)
+    right = min(w - 1, maxx + pad)
+    bottom = min(h - 1, maxy + pad)
+    width = max(1, right - left)
+    height = max(1, bottom - top)
+    return left, top, width, height
+
+
+def _median_ratio(a: List[float], b: List[float]) -> Optional[float]:
+    if not a or not b or len(a) != len(b):
+        return None
+    ratios = []
+    for x, y in zip(a, b):
+        if abs(x) > 1e-12:
+            ratios.append(y / x)
+    if not ratios:
+        return None
+    ratios.sort()
+    return float(ratios[len(ratios) // 2])
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--dataset", required=True, help="Original dataset XML used when annotating (used to find existing z and default poses file)")
+    p.add_argument("--poses", help="Pose cache JSON (defaults to dataset_poses.json next to --dataset)")
+    p.add_argument("--model", help="Optional replacement 3D model XML to use for all poses")
+    p.add_argument("--out", required=True, help="Output dataset path (.xml for dlib XML, otherwise COCO JSON)")
+    args = p.parse_args(argv)
+
+    dataset_path = args.dataset
+    if not os.path.exists(dataset_path):
+        print("Dataset XML not found:", dataset_path, file=sys.stderr)
+        return 2
+
+    poses_path = args.poses if args.poses else os.path.splitext(dataset_path)[0] + "_poses.json"
+    cache = _pose_cache.load_pose_cache(os.path.splitext(dataset_path)[0] + ".dummy")
+    # load_pose_cache expects an out_path; but we allow passing explicit poses file
+    if args.poses:
+        import json
+        with open(poses_path, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+
+    images_map: Dict[str, List[Dict]] = cache.get("images", {})
+    if not images_map:
+        print("No poses found in cache:", poses_path)
+        return 1
+
+    # Load original annotations to reuse existing z when available
+    existing = xml_writer.read_dataset(dataset_path)
+
+    annotations = []
+
+    for img_path, face_entries in images_map.items():
+        # face_entries: list of {face_index, pose}
+        # Determine image absolute path: if img_path is relative, try relative to cwd
+        img_abs = os.path.abspath(img_path)
+        # Create placeholder image shape (we don't strictly need image pixels for reprojection)
+        img_shape = (480, 640, 3)
+
+        for fe in face_entries:
+            pose = fe.get("pose")
+            if pose is None:
+                continue
+            model_xml = args.model if args.model else pose.get("model_xml")
+            if not model_xml or not os.path.exists(model_xml):
+                print(f"Warning: model xml not found for image {img_path}, skipping face", file=sys.stderr)
+                continue
+            pts3 = parse_3d_xml(model_xml)
+            if pts3 is None or pts3.shape[0] == 0:
+                print(f"Warning: failed parsing model {model_xml}", file=sys.stderr)
+                continue
+            params = dict(
+                yaw=float(pose.get("yaw", 0.0)),
+                pitch=float(pose.get("pitch", 0.0)),
+                roll=float(pose.get("roll", 0.0)),
+                scale=float(pose.get("scale", 1.0)),
+                tx=float(pose.get("tx", 0.0)),
+                ty=float(pose.get("ty", 0.0)),
+                center=np.array(pose.get("center", pts3.mean(axis=0).tolist()), dtype=np.float32),
+            )
+
+            pts2 = project_weak_perspective(pts3, yaw=params["yaw"], pitch=params["pitch"], roll=params["roll"], scale=params["scale"], tx=params["tx"], ty=params["ty"], center=params.get("center"))
+            # clip
+            pts2[:, 0] = np.clip(pts2[:, 0], 0, max(0, 640 - 1))
+            pts2[:, 1] = np.clip(pts2[:, 1], 0, max(0, 480 - 1))
+
+            # Build parts array (68 points) using mapping when available
+            parts = [(0, 0)] * 68
+            mapping = pose.get("mapping", [])
+            mapped = set()
+            for fa_idx, mo_idx in mapping:
+                if 0 <= fa_idx < 68 and 0 <= mo_idx < pts2.shape[0]:
+                    parts[fa_idx] = (int(round(float(pts2[mo_idx, 0]))), int(round(float(pts2[mo_idx, 1]))))
+                    mapped.add(mo_idx)
+
+            # Fill remaining by index match when possible
+            n = min(pts2.shape[0], 68)
+            for i in range(n):
+                if parts[i] == (0, 0):
+                    parts[i] = (int(round(float(pts2[i, 0]))), int(round(float(pts2[i, 1]))))
+
+            # Compute projected z
+            R = euler_degrees_to_matrix(params["yaw"], params["pitch"], params["roll"]) if hasattr(sys.modules.get('smart_flat.three_d'), 'euler_degrees_to_matrix') else None
+            center = params.get("center")
+            X = pts3.astype(np.float32) - (center.reshape(1, 3) if center is not None else pts3.mean(axis=0, keepdims=True))
+            if R is not None:
+                Xr = (R @ X.T).T
+                z_proj = (Xr[:, 2].astype(np.float32) * float(params["scale"]))
+            else:
+                z_proj = np.zeros((pts3.shape[0],), dtype=np.float32)
+
+            # Try to align z_proj to existing z if available in original dataset
+            z_list = [0.0] * 68
+            existing_anns = existing.get(os.path.abspath(img_path), [])
+            if existing_anns:
+                # use first existing annotation for this image as reference (best-effort)
+                ref = existing_anns[0]
+                ref_z = ref.z if ref.z is not None else None
+            else:
+                ref_z = None
+
+            if ref_z is not None:
+                # use mapping to collect paired samples
+                x_list = []
+                y_list = []
+                for fa_idx, mo_idx in mapping:
+                    if 0 <= fa_idx < len(ref_z) and 0 <= mo_idx < len(z_proj):
+                        if abs(ref_z[fa_idx]) > 1e-9:
+                            x_list.append(float(z_proj[mo_idx]))
+                            y_list.append(float(ref_z[fa_idx]))
+                if not x_list:
+                    # try index-wise
+                    nmin = min(len(ref_z), len(z_proj), 68)
+                    for i in range(nmin):
+                        if abs(ref_z[i]) > 1e-9:
+                            x_list.append(float(z_proj[i]))
+                            y_list.append(float(ref_z[i]))
+                if x_list:
+                    import numpy as _np
+                    sgn = float(_np.dot(_np.array(x_list), _np.array(y_list)))
+                    if sgn < 0:
+                        z_proj = -z_proj
+                    if len(x_list) >= 2:
+                        x = _np.array(x_list, dtype=_np.float32)
+                        y = _np.array(y_list, dtype=_np.float32)
+                        A = _np.stack([x, _np.ones_like(x)], axis=1)
+                        sol, *_ = _np.linalg.lstsq(A, y, rcond=None)
+                        a = float(sol[0]); b = float(sol[1])
+                        z_proj = a * z_proj + b
+                    else:
+                        if abs(x_list[0]) > 1e-9:
+                            a = float(y_list[0] / x_list[0])
+                            z_proj = a * z_proj
+
+            # pack z into 68-length list (use model index->fa index mapping when possible)
+            n_avail = min(len(z_proj), 68)
+            for i in range(n_avail):
+                # best-effort: if mapping maps a model idx to some fa idx, use that; else use index
+                z_list[i] = float(z_proj[i])
+
+            # bbox estimate
+            box = _bbox_from_points(parts, img_shape)
+
+            annotations.append(xml_writer.Annotation(file=img_path, box=box, parts=parts, z=z_list))
+
+    # write out dataset
+    out_path = args.out
+    if out_path.lower().endswith('.xml'):
+        xml_writer.write_dataset(out_path, annotations)
+        print('Wrote', out_path)
+    else:
+        # convert to coco keypoints annotations
+        coco_anns = []
+        for i, ann in enumerate(annotations):
+            coco_anns.append(coco_writer.CocoKeypointsAnnotation(file=ann.file, image_id=i + 1, category_id=1, box=ann.box, parts=ann.parts, z=ann.z))
+        coco_writer.write_coco(out_path, coco_anns)
+        print('Wrote', out_path)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

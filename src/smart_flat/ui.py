@@ -68,6 +68,8 @@ class Annotator:
         # Depth buffer per landmark
         self._z: List[float] = []        # current committed z (from FA or projection)
         self._proj_z: Optional[List[float]] = None  # z from current temp projection (for overlay / apply)
+        # Last confirmed 3D pose (for caching/regeneration)
+        self._last_pose: Optional[dict] = None
 
     # --- Helpers for handling placeholders and subset progress ---
     @staticmethod
@@ -584,6 +586,19 @@ class Annotator:
         """Apply projected points to fill missing, then exit 3D manage mode."""
         if self._proj_pts2d is None:
             return
+        # Cache current pose parameters and mapping for this image
+        if self._proj_params is not None:
+            self._last_pose = {
+                "yaw": float(self._proj_params.get("yaw", 0.0)),
+                "pitch": float(self._proj_params.get("pitch", 0.0)),
+                "roll": float(self._proj_params.get("roll", 0.0)),
+                "scale": float(self._proj_params.get("scale", 1.0)),
+                "tx": float(self._proj_params.get("tx", 0.0)),
+                "ty": float(self._proj_params.get("ty", 0.0)),
+                "center": [float(c) for c in self._proj_params.get("center", self._model3d.mean(axis=0) if self._model3d is not None else [0.0, 0.0, 0.0])],
+                "model_xml": self._model3d_path,
+                "mapping": list(self._fa_model_pairs) if self._fa_model_pairs else [],
+            }
         # Always capture projection z for all available indices into unified self._z
         if self._proj_z is not None:
             total = F.total_points()
@@ -670,6 +685,7 @@ class Annotator:
         self._detected_faces = []
         self._det_idx = -1
         self._z = []
+        self._last_pose = None
 
         self._create_window_if_needed()
         cv2.setMouseCallback(self.window_name, self._mouse_cb)
@@ -760,10 +776,11 @@ class Annotator:
                     xy = self.points[:]
                     # Ensure depth array is sized to total points
                     z_list = [(self._z[i] if i < len(self._z) else 0.0) for i in range(total)]
-                    self.faces.append({"xy": xy, "z": z_list})
+                    self.faces.append({"xy": xy, "z": z_list, "pose": (self._last_pose.copy() if self._last_pose else None)})
                     # reset for next face
                     self.points = []
                     self._z = []
+                    self._last_pose = None
                 elif len(self.points) == 0 and len(self.faces) > 0:
                     # Finish image; keep window open (do not destroy) so state like fullscreen persists
                     out_faces = []
@@ -771,6 +788,7 @@ class Annotator:
                         out_faces.append({
                             "xy": f.get("xy", [])[:],
                             "z": f.get("z", [])[:],
+                            "pose": f.get("pose"),
                         })
                     return "saved", out_faces
             elif key == 32:  # Space -> next subset if complete

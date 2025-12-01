@@ -25,12 +25,16 @@ Interactive annotator to label 68 facial landmarks following the dlib model. It 
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# Run as module
-python -m smart_flat --images "C:\\path\\to\\images" --output dataset.xml
+# Run as module, default COCO JSON output
+python -m smart_flat --images "C:\\path\\to\\images" --output dataset.json
 
 # Or use the console script after install (optional)
 python -m pip install -e .
-smart-flat --images "C:\\path\\to\\images" --output dataset.xml
+smart-flat --images "C:\\path\\to\\images" --output dataset.json
+
+"--output" controls the format:
+- If the path ends with ".xml", a dlib-style XML dataset is written (backwards compatible with the original tool).
+- For any other extension (e.g. ".json"), a COCO-style keypoints JSON is written (default).
 ```
 
 ## UI controls
@@ -80,3 +84,47 @@ The tool can optionally project a 3D landmarks model and commit depth per landma
 Scale and pose can be auto-fitted using n≥3 correspondences you enter with M; the projection auto-aligns using a coordinate-descent refinement.
 
 Depth z from the projection is automatically calibrated to the auto-detected depth (when available) via a robust linear fit with sign alignment.
+
+## Pose cache & regeneration
+When you confirm a 3D projection the annotator now saves a compact pose record for that face. All poses for the dataset are collected in a single JSON cache file next to your output dataset:
+
+- If your dataset is `dataset.xml` or `dataset.json`, the pose cache will be `dataset_poses.json`.
+
+What the cache contains (one file for all images):
+
+- `images`: mapping from image path -> list of face entries
+- Each face entry contains:
+  - `face_index`: the index of the face in the image (0-based)
+  - `pose`: object with the parameters used to place the 3D model on the image:
+    - `yaw`, `pitch`, `roll` (degrees)
+    - `scale` (units matching the weak-perspective projection)
+    - `tx`, `ty` (pixel translation)
+    - `center` (3D model center used for projection)
+    - `model_xml` (path to the 3D landmarks XML used when the pose was created)
+    - `mapping` (list of `[fa_idx, model_idx]` pairs used to align model points to face-alignment indices)
+
+Notes:
+
+- The annotator still stores per-landmark depth `z` values inside the main annotations (XML or COCO). The pose cache stores the geometric transform that produced those `z` values so they can be recomputed for a different model.
+- The cache is intentionally compact (poses + mapping + model reference) so you can reproject a replacement glasses model without redoing manual annotation.
+
+Regenerating annotations from the pose cache
+
+A helper script `scripts/regenerate_from_poses.py` is included to rebuild annotations from the cache. Typical usage:
+
+```powershell
+# Regenerate XML using stored model paths and poses
+python scripts/regenerate_from_poses.py --dataset dataset.xml --out regenerated.xml
+
+# Regenerate using a single replacement model for all poses
+python scripts/regenerate_from_poses.py --dataset dataset.xml --model new_glasses.xml --out regenerated.xml
+```
+
+Behavior of the regeneration script:
+
+- Reads `dataset_poses.json` (next to the dataset) unless you pass `--poses` explicitly.
+- For each cached pose it projects the referenced model (or the `--model` you pass) using the stored yaw/pitch/roll/scale/tx/ty/center and `mapping` to reconstruct 2D keypoints.
+- It attempts to recover depth (`z`) by projecting the model's 3D points and aligning them to any existing `z` in the original dataset (sign alignment + linear fit), so the regenerated dataset will contain sensible per-landmark depth values when possible.
+- Writes output to `--out` (if `.xml` a dlib-style XML is written; otherwise a COCO JSON is written).
+
+If you want exact bboxes based on real image sizes, run the script from the same working directory you used during annotation (so stored image paths resolve), or modify the script to load each image and compute a precise bounding box.

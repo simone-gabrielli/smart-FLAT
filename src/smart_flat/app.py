@@ -9,6 +9,8 @@ import numpy as np
 
 from . import image_io
 from . import xml_writer
+from . import coco_writer
+from . import pose_cache
 from . import features as F
 from .ui import Annotator
 
@@ -35,16 +37,16 @@ def _bbox_from_points(pts: List[Tuple[int, int]], img_shape: Tuple[int, int, int
 
 
 def main(argv: List[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Interactive dlib 68-point landmarks labeller")
+    parser = argparse.ArgumentParser(description="Interactive 68-point landmarks labeller (dlib XML or COCO JSON)")
     parser.add_argument("--images", required=True, help="Folder with input images")
-    parser.add_argument("--output", required=True, help="Output dlib dataset XML path")
+    parser.add_argument("--output", required=True, help="Output dataset path (default: COCO JSON, or XML if endswith .xml)")
     parser.add_argument("--start-index", type=int, default=0, help="Start from image index N")
     parser.add_argument("--window-scale", type=float, default=1.0, help="UI window scale (e.g., 0.8 for smaller)")
     parser.add_argument("--no-prewarm-detector", action="store_true", help="Skip loading the landmarks detector at startup")
     args = parser.parse_args(argv)
 
     img_folder = args.images
-    out_xml = args.output
+    out_path = args.output
     start_idx = max(0, args.start_index)
 
     if not os.path.isdir(img_folder):
@@ -65,21 +67,26 @@ def main(argv: List[str] | None = None) -> int:
         except ImportError:
             print("Detector pre-warm skipped: face-alignment not installed")
 
-    # Load existing annotations for resume
-    existing = xml_writer.read_dataset(out_xml)
-    # existing: Dict[file_abs, List[Annotation]]
-    existing_paths = set(existing.keys())
+    # Detect format from extension (default: COCO JSON if not .xml)
+    use_xml = out_path.lower().endswith(".xml")
+
+    # Load existing annotations for resume (only for XML format)
+    existing_paths = set()
+    annotations_xml: List[xml_writer.Annotation] = []
+    if use_xml:
+        existing = xml_writer.read_dataset(out_path)
+        existing_paths = set(existing.keys())
+        for lst in existing.values():
+            annotations_xml.extend(lst)
 
     annotator = Annotator(window_scale=args.window_scale)
 
-    # Flatten existing to a list
-    annotations: List[xml_writer.Annotation] = []
-    for lst in existing.values():
-        annotations.extend(lst)
+    # For COCO, we track separate annotation objects
+    annotations_coco: List[coco_writer.CocoKeypointsAnnotation] = []
 
     for idx, path in enumerate(files[start_idx:], start=start_idx):
         abspath = os.path.abspath(path)
-        if abspath in existing_paths:
+        if use_xml and abspath in existing_paths:
             print(f"[{idx+1}/{len(files)}] Skipping already annotated: {path}")
             continue
         print(f"[{idx+1}/{len(files)}] Annotating: {path}")
@@ -99,19 +106,38 @@ def main(argv: List[str] | None = None) -> int:
                 if len(points) != F.total_points():
                     continue
                 box = _bbox_from_points(points, img.shape)
-                annotations.append(xml_writer.Annotation(file=path, box=box, parts=points, z=z_list))
+                if use_xml:
+                    annotations_xml.append(xml_writer.Annotation(file=path, box=box, parts=points, z=z_list))
+                else:
+                    annotations_coco.append(
+                        coco_writer.CocoKeypointsAnnotation(
+                            file=path,
+                            image_id=idx + 1,
+                            category_id=1,
+                            box=box,
+                            parts=points,
+                            z=z_list,
+                        )
+                    )
+            # Update pose cache for this image (if any poses were recorded)
+            try:
+                pose_cache.update_pose_cache(out_path, path, faces)
+            except Exception as e:
+                print(f"Warning: failed to update pose cache for {path}: {e}")
             # Write dataset with all annotations accumulated
-            xml_writer.write_dataset(out_xml, annotations)
+            if use_xml:
+                xml_writer.write_dataset(out_path, annotations_xml)
+            else:
+                coco_writer.write_coco(out_path, annotations_coco)
             print(f"Saved {len(faces)} face(s) for: {path}")
         else:
             print(f"Skipped (not saved) for image: {path}")
 
     # Final write to ensure file exists even if nothing new was added
-    if annotations:
-        xml_writer.write_dataset(out_xml, annotations)
+    if use_xml:
+        xml_writer.write_dataset(out_path, annotations_xml)
     else:
-        # initialize empty dataset
-        xml_writer.write_dataset(out_xml, [])
+        coco_writer.write_coco(out_path, annotations_coco)
     return 0
 
 
